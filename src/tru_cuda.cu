@@ -459,8 +459,12 @@ extern "C" int cuda_miner_get_device_info(int device_id, CudaDeviceInfo* out_inf
     if (!out_info) return -1;
     memset(out_info, 0, sizeof(CudaDeviceInfo));
 
+    int phys_count = 1;
+    cudaGetDeviceCount(&phys_count);
+    if (phys_count <= 0) phys_count = 1;
+
     cudaDeviceProp prop;
-    cudaError_t err = cudaGetDeviceProperties(&prop, device_id);
+    cudaError_t err = cudaGetDeviceProperties(&prop, device_id % phys_count);
     if (err != cudaSuccess) return -1;
 
     strncpy(out_info->name, prop.name, sizeof(out_info->name) - 1);
@@ -520,7 +524,10 @@ extern "C" int cuda_miner_get_device_info(int device_id, CudaDeviceInfo* out_inf
 
 extern "C" int cuda_miner_init(int device_id) {
     if (device_id < 0 || device_id >= MAX_CUDA_DEVICES) return -10;
-    cudaError_t err = cudaSetDevice(device_id);
+    int phys_count = 1;
+    cudaGetDeviceCount(&phys_count);
+    if (phys_count <= 0) phys_count = 1;
+    cudaError_t err = cudaSetDevice(device_id % phys_count);
     if (err != cudaSuccess) return -1;
 
     cudaDeviceSetCacheConfig(cudaFuncCachePreferL1);
@@ -562,7 +569,10 @@ extern "C" void cuda_miner_cleanup_device(int device_id) {
     CudaDeviceState& st = g_dev_states[device_id];
     if (!st.is_initialized) return;
 
-    cudaSetDevice(device_id);
+    int phys_count = 1;
+    cudaGetDeviceCount(&phys_count);
+    if (phys_count <= 0) phys_count = 1;
+    cudaSetDevice(device_id % phys_count);
     for (int s = 0; s < 2; s++) {
         if (st.d_found[s]) { cudaFree(st.d_found[s]); st.d_found[s] = nullptr; }
         if (st.d_found_nonce[s]) { cudaFree(st.d_found_nonce[s]); st.d_found_nonce[s] = nullptr; }
@@ -596,7 +606,10 @@ extern "C" int cuda_miner_search_device(
     CudaDeviceState& st = g_dev_states[device_id];
     if (!st.is_initialized || !out_result) return -1;
 
-    cudaError_t err = cudaSetDevice(device_id);
+    int phys_count = 1;
+    cudaGetDeviceCount(&phys_count);
+    if (phys_count <= 0) phys_count = 1;
+    cudaError_t err = cudaSetDevice(device_id % phys_count);
     if (err != cudaSuccess) return -1;
 
     uint32_t w0 = ((uint32_t)header80[64] << 24) | ((uint32_t)header80[65] << 16) |
@@ -614,7 +627,7 @@ extern "C" int cuda_miner_search_device(
     int s = st.current_stream_idx;
 
     if (template_changed) {
-        cudaDeviceSynchronize();
+        cudaStreamSynchronize(st.streams[s]);
 
         memcpy(st.cached_midstate, midstate, 32);
         memcpy(st.cached_header80_slice, &header80[64], 12);
@@ -626,11 +639,11 @@ extern "C" int cuda_miner_search_device(
         host_precompute_s1_r3(midstate, w0, w1, w2, &h_midstate_both[8]);
 
         for (int step = 0; step < 2; step++) {
-            cudaMemcpy(st.d_midstate_both[step], h_midstate_both, 64, cudaMemcpyHostToDevice);
-            cudaMemcpy(st.d_target[step], target, 32, cudaMemcpyHostToDevice);
-            cudaMemset(st.d_found[step], 0, sizeof(int));
+            cudaMemcpyAsync(st.d_midstate_both[step], h_midstate_both, 64, cudaMemcpyHostToDevice, st.streams[step]);
+            cudaMemcpyAsync(st.d_target[step], target, 32, cudaMemcpyHostToDevice, st.streams[step]);
+            cudaMemsetAsync(st.d_found[step], 0, sizeof(int), st.streams[step]);
+            cudaStreamSynchronize(st.streams[step]);
         }
-        cudaDeviceSynchronize();
     }
 
     const int threads_per_block = 256;

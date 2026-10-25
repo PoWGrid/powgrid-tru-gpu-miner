@@ -3,7 +3,7 @@ mod opencl_backend;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::io::{IsTerminal, Write};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
@@ -497,7 +497,7 @@ impl Dashboard {
 
         out.push_str(&border_top);
         if self.is_pool_mode {
-            out.push_str(&box_row("\x1b[1;36m► POWGRID TRU ($TRU) HIGH-PERFORMANCE TRUHASH GPU MINER v1.3.3\x1b[0m", 74));
+            out.push_str(&box_row("\x1b[1;36m► POWGRID TRU ($TRU) HIGH-PERFORMANCE TRUHASH GPU MINER v1.3.4\x1b[0m", 74));
         } else {
             out.push_str(&box_row("\x1b[1;36m► TRU FAT MINER ($TRU) HIGH-SPEED SOLO GPU ENGINE v2.3\x1b[0m", 74));
         }
@@ -1394,6 +1394,11 @@ fn run_http_client(
 }
 
 fn main() {
+    // Ensure deterministic CUDA device ordering matching NVML and PCI topology
+    if std::env::var("CUDA_DEVICE_ORDER").is_err() {
+        std::env::set_var("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
+    }
+
     let args: Vec<String> = env::args().collect();
     let mut raw_pool_url = "wss://tru.powgrid.xyz/stratum".to_string();
     let mut wallet_addr = String::new();
@@ -1404,10 +1409,15 @@ fn main() {
     let mut manual_watt_limit: Option<u32> = None;
     let mut force_http = false;
     let mut is_hiveos = false;
+    let mut emulate_gpus: Option<String> = None;
 
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
+            "--emulate-gpus" | "--mock-gpus" | "--emulate-mixed" if i + 1 < args.len() => {
+                emulate_gpus = Some(args[i + 1].clone());
+                i += 1;
+            }
             "--pool" | "-o" if i + 1 < args.len() => {
                 raw_pool_url = args[i + 1].clone();
                 i += 1;
@@ -1448,7 +1458,7 @@ fn main() {
             }
             "--help" | "-h" => {
                 println!("Usage: powgrid-tru-gpu-miner [OPTIONS]");
-                println!("PowGrid TRU GPU Miner v1.3.3 - Algorithm: TRUHash");
+                println!("PowGrid TRU GPU Miner v1.3.4 - Algorithm: TRUHash");
                 println!("Options:");
                 println!("  --pool, -o <URL>          Target Pool URL (default: wss://tru.powgrid.xyz/stratum)");
                 println!("  --wallet, -u <ADDR>       TRU payout wallet address (required)");
@@ -1464,6 +1474,12 @@ fn main() {
             _ => {}
         }
         i += 1;
+    }
+
+    if emulate_gpus.is_none() {
+        if let Ok(val) = env::var("TRU_EMULATE_GPUS") {
+            emulate_gpus = Some(val);
+        }
     }
 
     if wallet_addr.is_empty() {
@@ -1503,7 +1519,8 @@ fn main() {
 
     let all_ocl_devices = opencl_backend::get_opencl_devices();
     let filtered_ocl_devices: Vec<opencl_backend::OpenClDeviceInfo> = all_ocl_devices
-        .into_iter()
+        .iter()
+        .cloned()
         .filter(|d| detected_cuda_count == 0 || !d.is_nvidia)
         .collect();
 
@@ -1573,7 +1590,86 @@ fn main() {
         });
     }
 
-    if all_available_devices.is_empty() {
+    let (emulate_nv_count, emulate_amd_count) = if let Some(ref s) = emulate_gpus {
+        let s_lower = s.to_lowercase();
+        if s_lower.contains(',') {
+            let parts: Vec<&str> = s_lower.split(',').collect();
+            let nv = parts[0].trim().trim_end_matches("nv").parse::<usize>().unwrap_or(0);
+            let amd = parts[1].trim().trim_end_matches("amd").parse::<usize>().unwrap_or(0);
+            (nv, amd)
+        } else if s_lower.ends_with("nv") {
+            (s_lower.trim_end_matches("nv").parse::<usize>().unwrap_or(0), 0)
+        } else if s_lower.ends_with("amd") {
+            (0, s_lower.trim_end_matches("amd").parse::<usize>().unwrap_or(0))
+        } else if let Ok(total) = s_lower.parse::<usize>() {
+            (total, 0)
+        } else {
+            (0, 0)
+        }
+    } else {
+        (0, 0)
+    };
+
+    if emulate_nv_count > 0 || emulate_amd_count > 0 {
+        all_available_devices.clear();
+        let mut dev_info = CudaDeviceInfo {
+            name: [0; 256],
+            arch_name: [0; 64],
+            sm_count: 0,
+            major: 0,
+            minor: 0,
+            total_memory: 0,
+            recommended_batch_size: 4_194_304,
+            max_threads_per_block: 256,
+        };
+        let dev_info_ok = unsafe { cuda_miner_get_device_info(0, &mut dev_info) == 0 };
+        let base_name = if dev_info_ok {
+            c_str_to_string(&dev_info.name)
+        } else {
+            "CUDA GPU".to_string()
+        };
+        let arch_name = if dev_info_ok {
+            c_str_to_string(&dev_info.arch_name)
+        } else {
+            "CUDA".to_string()
+        };
+
+        for i in 0..emulate_nv_count {
+            all_available_devices.push(UnifiedDevice {
+                name: format!("{} [GPU #{}]", base_name, i),
+                arch_name: arch_name.clone(),
+                sm_count: dev_info.sm_count,
+                recommended_batch_size: 4_194_304,
+                backend: DeviceBackend::Cuda { cuda_id: i as i32 },
+            });
+        }
+
+        let base_ocl_info = all_ocl_devices.first().cloned();
+        for j in 0..emulate_amd_count {
+            let gpu_idx = emulate_nv_count + j;
+            if let Some(ref base) = base_ocl_info {
+                let mut info = base.clone();
+                info.device_name = format!("AMD Radeon RX 7900 XTX [GPU #{}]", gpu_idx);
+                info.vendor = "Advanced Micro Devices".to_string();
+                info.compute_units = 96;
+                all_available_devices.push(UnifiedDevice {
+                    name: format!("AMD Radeon RX 7900 XTX [GPU #{}]", gpu_idx),
+                    arch_name: "OpenCL AMD (RDNA3)".to_string(),
+                    sm_count: 96,
+                    recommended_batch_size: 4_194_304,
+                    backend: DeviceBackend::OpenCl { ocl_info: info },
+                });
+            } else {
+                all_available_devices.push(UnifiedDevice {
+                    name: format!("AMD Radeon RX 7900 XTX [GPU #{}]", gpu_idx),
+                    arch_name: "OpenCL AMD (Emulated)".to_string(),
+                    sm_count: 96,
+                    recommended_batch_size: 4_194_304,
+                    backend: DeviceBackend::Cuda { cuda_id: gpu_idx as i32 },
+                });
+            }
+        }
+    } else if all_available_devices.is_empty() {
         all_available_devices.push(UnifiedDevice {
             name: "CUDA GPU #0".to_string(),
             arch_name: "CUDA".to_string(),
@@ -1628,8 +1724,13 @@ fn main() {
         let nvml = match dev.backend {
             DeviceBackend::Cuda { cuda_id } => {
                 let mon = NvmlMonitor::new(cuda_id as u32);
+                let mon = if mon.device.is_null() && cuda_id != 0 {
+                    NvmlMonitor::new(0)
+                } else {
+                    mon
+                };
                 if let Some(w) = manual_watt_limit {
-                    mon.apply_power_limit(cuda_id as u32, w);
+                    mon.apply_power_limit(0, w);
                 }
                 mon
             }
@@ -1712,7 +1813,7 @@ fn main() {
     }
 
     dashboard.add_event(format!(
-        "[{}] 🚀 Initialized PowGrid TRU GPU Miner v1.3.3 ({} GPU{} active)",
+        "[{}] 🚀 Initialized PowGrid TRU GPU Miner v1.3.4 ({} GPU{} active)",
         get_time_str(),
         dashboard.gpus.len(),
         if dashboard.gpus.len() > 1 { "s" } else { "" }
@@ -1737,23 +1838,28 @@ fn main() {
         });
     }
 
-    let worker_nonce_seed: u32 = {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        std::hash::Hash::hash(&worker_name, &mut hasher);
-        std::hash::Hasher::finish(&hasher) as u32
-    };
-
-    let nonce_counter = Arc::new(AtomicU32::new(rand_u32() ^ worker_nonce_seed));
+    let total_active_gpus = gpu_shared_states.len().max(1) as u32;
+    let global_submitted_shares = Arc::new(Mutex::new(HashSet::<(u32, u32)>::new()));
     let mut worker_handles = Vec::new();
 
-    for (dev_idx, backend, batch_size, hashes_counter) in gpu_shared_states.iter() {
+    for (gpu_rank, (dev_idx, backend, batch_size, hashes_counter)) in gpu_shared_states.iter().enumerate() {
+        let gpu_rank = gpu_rank as u32;
         let dev_idx = *dev_idx;
         let backend = backend.clone();
         let batch_size = *batch_size;
         let thread_job_slot = Arc::clone(&job_slot);
-        let thread_nonce_counter = Arc::clone(&nonce_counter);
         let thread_hashes_counter = Arc::clone(hashes_counter);
         let thread_share_tx = share_tx.clone();
+        let thread_global_dedup = Arc::clone(&global_submitted_shares);
+
+        // Disjoint noncespace partitioning: each GPU gets 2^32 / N nonces
+        let gpu_slice_size: u64 = 0x1_0000_0000u64 / (total_active_gpus as u64);
+        let gpu_nonce_start: u32 = (gpu_rank as u64 * gpu_slice_size) as u32;
+        let gpu_nonce_end: u32 = if gpu_rank == total_active_gpus - 1 {
+            0xFFFF_FFFFu32
+        } else {
+            ((gpu_rank as u64 + 1) * gpu_slice_size - 1) as u32
+        };
 
         match backend {
             DeviceBackend::Cuda { cuda_id } => {
@@ -1775,7 +1881,8 @@ fn main() {
                         let mut local_target = [0xffu8; 32];
                         let mut local_diff = 0.0f64;
                         let mut local_job_received_at = Instant::now();
-                        let mut local_submitted_nonces = HashSet::<u32>::new();
+                        let slice_range = (gpu_nonce_end - gpu_nonce_start).max(1);
+                        let mut local_nonce_cursor = gpu_nonce_start.wrapping_add(rand_u32() % slice_range);
 
                         while RUNNING.load(Ordering::Relaxed) {
                             {
@@ -1793,7 +1900,7 @@ fn main() {
                                                 local_midstate = j.midstate;
                                                 local_job_base_ntime = u32::from_le_bytes([j.header80[68], j.header80[69], j.header80[70], j.header80[71]]);
                                                 local_job_received_at = Instant::now();
-                                                local_submitted_nonces.clear();
+                                                local_nonce_cursor = gpu_nonce_start.wrapping_add(rand_u32() % slice_range);
                                             }
                                             local_target = j.target_le;
                                             local_diff = j.diff;
@@ -1808,14 +1915,18 @@ fn main() {
                             }
 
                             let elapsed_sec = local_job_received_at.elapsed().as_secs() as u32;
-                            let effective_ntime = local_job_base_ntime.saturating_add(elapsed_sec.min(55));
+                            let effective_ntime = local_job_base_ntime.saturating_add(elapsed_sec.min(600));
                             let active_cur_ntime = u32::from_le_bytes([local_h80[68], local_h80[69], local_h80[70], local_h80[71]]);
                             if effective_ntime != active_cur_ntime {
                                 local_h80[68..72].copy_from_slice(&effective_ntime.to_le_bytes());
-                                local_submitted_nonces.clear();
                             }
 
-                            let start_nonce = thread_nonce_counter.fetch_add(batch_size, Ordering::Relaxed);
+                            let start_nonce = local_nonce_cursor;
+                            if (local_nonce_cursor as u64) + (batch_size as u64) >= (gpu_nonce_end as u64) {
+                                local_nonce_cursor = gpu_nonce_start;
+                            } else {
+                                local_nonce_cursor += batch_size;
+                            }
 
                             let mut res = CudaMiningResult {
                                 found: 0,
@@ -1837,26 +1948,36 @@ fn main() {
 
                             thread_hashes_counter.fetch_add(batch_size as u64, Ordering::Relaxed);
 
-                            if res.found != 0 && local_submitted_nonces.insert(res.nonce) {
-                                let mut check_h80 = local_h80;
-                                check_h80[76..80].copy_from_slice(&res.nonce.to_le_bytes());
-                                let verified_hash = compute_tru_hash(&check_h80);
+                            if res.found != 0 {
+                                let current_ntime = u32::from_le_bytes([local_h80[68], local_h80[69], local_h80[70], local_h80[71]]);
+                                let is_new_share = {
+                                    if let Ok(mut dedup) = thread_global_dedup.lock() {
+                                        dedup.insert((current_ntime, res.nonce))
+                                    } else {
+                                        true
+                                    }
+                                };
 
-                                if compare256_le(&verified_hash, &local_target) {
-                                    let current_ntime = u32::from_le_bytes([local_h80[68], local_h80[69], local_h80[70], local_h80[71]]);
-                                    let bits = u32::from_str_radix(&local_bits_hex, 16)
-                                        .unwrap_or_else(|_| u32::from_le_bytes([local_h80[72], local_h80[73], local_h80[74], local_h80[75]]));
-                                    let block_target = bits_to_target_le(bits);
-                                    let is_block = compare256_le(&verified_hash, &block_target);
+                                if is_new_share {
+                                    let mut check_h80 = local_h80;
+                                    check_h80[76..80].copy_from_slice(&res.nonce.to_le_bytes());
+                                    let verified_hash = compute_tru_hash(&check_h80);
 
-                                    let _ = thread_share_tx.send(ShareSubmission {
-                                        job_id: local_job_id.clone(),
-                                        nonce: res.nonce,
-                                        ntime: current_ntime,
-                                        hashrate: 0.0,
-                                        is_block,
-                                        height: local_height,
-                                    });
+                                    if compare256_le(&verified_hash, &local_target) {
+                                        let bits = u32::from_str_radix(&local_bits_hex, 16)
+                                            .unwrap_or_else(|_| u32::from_le_bytes([local_h80[72], local_h80[73], local_h80[74], local_h80[75]]));
+                                        let block_target = bits_to_target_le(bits);
+                                        let is_block = compare256_le(&verified_hash, &block_target);
+
+                                        let _ = thread_share_tx.send(ShareSubmission {
+                                            job_id: local_job_id.clone(),
+                                            nonce: res.nonce,
+                                            ntime: current_ntime,
+                                            hashrate: 0.0,
+                                            is_block,
+                                            height: local_height,
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -1889,7 +2010,8 @@ fn main() {
                         let mut local_target = [0xffu8; 32];
                         let mut local_diff = 0.0f64;
                         let mut local_job_received_at = Instant::now();
-                        let mut local_submitted_nonces = HashSet::<u32>::new();
+                        let slice_range = (gpu_nonce_end - gpu_nonce_start).max(1);
+                        let mut local_nonce_cursor = gpu_nonce_start.wrapping_add(rand_u32() % slice_range);
 
                         while RUNNING.load(Ordering::Relaxed) {
                             {
@@ -1907,7 +2029,7 @@ fn main() {
                                                 local_midstate = j.midstate;
                                                 local_job_base_ntime = u32::from_le_bytes([j.header80[68], j.header80[69], j.header80[70], j.header80[71]]);
                                                 local_job_received_at = Instant::now();
-                                                local_submitted_nonces.clear();
+                                                local_nonce_cursor = gpu_nonce_start.wrapping_add(rand_u32() % slice_range);
                                             }
                                             local_target = j.target_le;
                                             local_diff = j.diff;
@@ -1922,14 +2044,18 @@ fn main() {
                             }
 
                             let elapsed_sec = local_job_received_at.elapsed().as_secs() as u32;
-                            let effective_ntime = local_job_base_ntime.saturating_add(elapsed_sec.min(55));
+                            let effective_ntime = local_job_base_ntime.saturating_add(elapsed_sec.min(600));
                             let active_cur_ntime = u32::from_le_bytes([local_h80[68], local_h80[69], local_h80[70], local_h80[71]]);
                             if effective_ntime != active_cur_ntime {
                                 local_h80[68..72].copy_from_slice(&effective_ntime.to_le_bytes());
-                                local_submitted_nonces.clear();
                             }
 
-                            let start_nonce = thread_nonce_counter.fetch_add(batch_size, Ordering::Relaxed);
+                            let start_nonce = local_nonce_cursor;
+                            if (local_nonce_cursor as u64) + (batch_size as u64) >= (gpu_nonce_end as u64) {
+                                local_nonce_cursor = gpu_nonce_start;
+                            } else {
+                                local_nonce_cursor += batch_size;
+                            }
 
                             let search_res = ocl_worker.search(
                                 &local_midstate,
@@ -1942,13 +2068,21 @@ fn main() {
                             thread_hashes_counter.fetch_add(batch_size as u64, Ordering::Relaxed);
 
                             if let Ok(Some((nonce, _hash))) = search_res {
-                                if local_submitted_nonces.insert(nonce) {
+                                let current_ntime = u32::from_le_bytes([local_h80[68], local_h80[69], local_h80[70], local_h80[71]]);
+                                let is_new_share = {
+                                    if let Ok(mut dedup) = thread_global_dedup.lock() {
+                                        dedup.insert((current_ntime, nonce))
+                                    } else {
+                                        true
+                                    }
+                                };
+
+                                if is_new_share {
                                     let mut check_h80 = local_h80;
                                     check_h80[76..80].copy_from_slice(&nonce.to_le_bytes());
                                     let verified_hash = compute_tru_hash(&check_h80);
 
                                     if compare256_le(&verified_hash, &local_target) {
-                                        let current_ntime = u32::from_le_bytes([local_h80[68], local_h80[69], local_h80[70], local_h80[71]]);
                                         let bits = u32::from_str_radix(&local_bits_hex, 16)
                                             .unwrap_or_else(|_| u32::from_le_bytes([local_h80[72], local_h80[73], local_h80[74], local_h80[75]]));
                                         let block_target = bits_to_target_le(bits);
@@ -2024,7 +2158,9 @@ fn main() {
                     last_job_id_seen = j.job_id.clone();
                     current_height = j.height;
                     current_bits_hex = j.bits_hex.clone();
-                    nonce_counter.store(rand_u32() ^ worker_nonce_seed, Ordering::Relaxed);
+                    if let Ok(mut dedup) = global_submitted_shares.lock() {
+                        dedup.clear();
+                    }
                 }
                 dashboard.worker_diff = j.diff;
             }
@@ -2036,7 +2172,14 @@ fn main() {
                 if let Some(gpu) = dashboard.gpus.get_mut(idx) {
                     let cur_h = hashes_counter.load(Ordering::Relaxed);
                     let diff_h = cur_h.saturating_sub(gpu.last_tick_hashes);
-                    gpu.current_mhs = (diff_h as f64 / dt) / 1_000_000.0;
+                    let instant_mhs = (diff_h as f64 / dt) / 1_000_000.0;
+                    if gpu.current_mhs <= 0.001 {
+                        gpu.current_mhs = instant_mhs;
+                    } else {
+                        // Exponential Moving Average smoothing (65% previous, 35% current)
+                        // prevents display spikes from batch completion boundaries
+                        gpu.current_mhs = gpu.current_mhs * 0.65 + instant_mhs * 0.35;
+                    }
                     gpu.last_tick_hashes = cur_h;
                     gpu.total_hashes = cur_h;
                 }
@@ -2134,7 +2277,7 @@ mod tests {
         assert_eq!(visible_len(&border_bot), 78);
 
         let lines = vec![
-            box_row("\x1b[1;36m► POWGRID TRU ($TRU) HIGH-PERFORMANCE TRUHASH GPU MINER v1.3.3\x1b[0m", 74),
+            box_row("\x1b[1;36m► POWGRID TRU ($TRU) HIGH-PERFORMANCE TRUHASH GPU MINER v1.3.4\x1b[0m", 74),
             two_col_row("\x1b[90mPool:\x1b[0m \x1b[1;37mwss://tru.powgrid.xyz/stratum\x1b[0m", 39, "\x1b[90mStatus:\x1b[0m \x1b[1;32m● ONLINE (Connected)\x1b[0m", 74),
             two_col_row("\x1b[90mWallet:\x1b[0m \x1b[36mTRU1111111...1111\x1b[0m", 39, "\x1b[90mWorker:\x1b[0m \x1b[1;33mlaptop\x1b[0m \x1b[90m(PPLNS Pool)\x1b[0m", 74),
             box_row("\x1b[1;35mHARDWARE & GPU ENGINE CONFIGURATION (1 GPUs Active)\x1b[0m", 74),
@@ -2150,7 +2293,7 @@ mod tests {
             box_row("[18:54:54] ⚡ New block #27732 work template (diff: 1.80)", 74),
             box_row("[18:54:53] ⚡ Connected to WSS Stratum! Subscribing...", 74),
             box_row("[18:54:53] 🌐 Connecting to Stratum WSS: wss://tru.powgrid.xyz/stratum", 74),
-            box_row("[18:54:53] 🚀 Initialized PowGrid TRU GPU Miner v1.3.3 (1 GPU active)", 74),
+            box_row("[18:54:53] 🚀 Initialized PowGrid TRU GPU Miner v1.3.4 (1 GPU active)", 74),
         ];
 
         for (i, line) in lines.iter().enumerate() {

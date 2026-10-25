@@ -58,7 +58,7 @@ READEEOF
 # HiveOS files
 cat << 'MANIFEOF' > "$PKG_DIR/hiveos/powgrid-tru-miner/h-manifest.conf"
 CUSTOM_NAME="powgrid-tru-miner"
-CUSTOM_VERSION="1.3.3"
+CUSTOM_VERSION="1.3.4"
 CUSTOM_BUILD="1"
 CUSTOM_LOG_BASENAME="/var/log/miner/$CUSTOM_NAME/$CUSTOM_NAME"
 CUSTOM_CONFIG_FILENAME="/hive/miners/custom/$CUSTOM_NAME/powgrid.conf"
@@ -162,12 +162,18 @@ try:
             if gpus and isinstance(gpus, list):
                 full_hs = [0] * len(gpus)
                 nv_i = 0
+                nv_total = sum(1 for c in gpus if c.get('brand', '').lower() == 'nvidia')
+                amd_i = nv_total
                 for idx, card in enumerate(gpus):
                     brand = card.get('brand', '').lower()
                     if brand == 'nvidia':
                         if nv_i < len(hs_arr):
                             full_hs[idx] = hs_arr[nv_i]
-                        nv_i += 1
+                            nv_i += 1
+                    elif brand == 'amd':
+                        if amd_i < len(hs_arr):
+                            full_hs[idx] = hs_arr[amd_i]
+                            amd_i += 1
                 hs_arr = full_hs
         except Exception:
             pass
