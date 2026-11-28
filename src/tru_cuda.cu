@@ -300,18 +300,20 @@ extern "C" __global__ void tru_blackwell_kernel_2way(
         }
     }
 
-    // Fast target check candidate 1
-    bool cand1 = true;
-    uint32_t b31_1 = pred_s7_1 & 0xff;
-    if (b31_1 > target[31]) cand1 = false;
-    else if (b31_1 == target[31]) {
-        uint32_t b30_1 = (pred_s7_1 >> 8) & 0xff;
-        if (b30_1 > target[30]) cand1 = false;
-        else if (b30_1 == target[30]) {
-            uint32_t b29_1 = (pred_s7_1 >> 16) & 0xff;
-            if (b29_1 > target[29]) cand1 = false;
-            else if (b29_1 == target[29]) {
-                if (((pred_s7_1 >> 24) & 0xff) > target[28]) cand1 = false;
+    // Fast target check candidate 1 (guard odd batch tail so idx0 + 1 stays within [0, batch_size))
+    bool cand1 = (idx0 + 1 < batch_size);
+    if (cand1) {
+        uint32_t b31_1 = pred_s7_1 & 0xff;
+        if (b31_1 > target[31]) cand1 = false;
+        else if (b31_1 == target[31]) {
+            uint32_t b30_1 = (pred_s7_1 >> 8) & 0xff;
+            if (b30_1 > target[30]) cand1 = false;
+            else if (b30_1 == target[30]) {
+                uint32_t b29_1 = (pred_s7_1 >> 16) & 0xff;
+                if (b29_1 > target[29]) cand1 = false;
+                else if (b29_1 == target[29]) {
+                    if (((pred_s7_1 >> 24) & 0xff) > target[28]) cand1 = false;
+                }
             }
         }
     }
@@ -452,6 +454,16 @@ static void host_precompute_s1_r3(const uint32_t midstate[8], uint32_t w0, uint3
 extern "C" int cuda_miner_get_device_count(int* out_count) {
     if (!out_count) return -1;
     cudaError_t err = cudaGetDeviceCount(out_count);
+    return (err == cudaSuccess) ? 0 : -1;
+}
+
+extern "C" int cuda_miner_get_pci_bus_id(int device_id, char* out_pci, int out_len) {
+    if (!out_pci || out_len <= 0) return -1;
+    out_pci[0] = '\0';
+    int phys_count = 1;
+    cudaGetDeviceCount(&phys_count);
+    if (phys_count <= 0) phys_count = 1;
+    cudaError_t err = cudaDeviceGetPCIBusId(out_pci, out_len, device_id % phys_count);
     return (err == cudaSuccess) ? 0 : -1;
 }
 
@@ -646,9 +658,15 @@ extern "C" int cuda_miner_search_device(
         }
     }
 
+    if (batch_size == 0) {
+        memset(out_result, 0, sizeof(CudaMiningResult));
+        return 0;
+    }
+
     const int threads_per_block = 256;
-    // 2-Way ILP: each thread handles 2 nonces
-    int num_blocks = ((batch_size / 2) + threads_per_block - 1) / threads_per_block;
+    // 2-Way ILP: each thread handles 2 nonces (round up for odd batch sizes)
+    uint64_t half_batch = ((uint64_t)batch_size + 1ULL) / 2ULL;
+    int num_blocks = (int)((half_batch + threads_per_block - 1ULL) / threads_per_block);
 
     cudaMemsetAsync(st.d_found[s], 0, sizeof(int), st.streams[s]);
 

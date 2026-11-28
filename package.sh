@@ -58,7 +58,7 @@ READEEOF
 # HiveOS files
 cat << 'MANIFEOF' > "$PKG_DIR/hiveos/powgrid-tru-miner/h-manifest.conf"
 CUSTOM_NAME="powgrid-tru-miner"
-CUSTOM_VERSION="1.3.4"
+CUSTOM_VERSION="1.3.5"
 CUSTOM_BUILD="1"
 CUSTOM_LOG_BASENAME="/var/log/miner/$CUSTOM_NAME/$CUSTOM_NAME"
 CUSTOM_CONFIG_FILENAME="/hive/miners/custom/$CUSTOM_NAME/powgrid.conf"
@@ -72,11 +72,24 @@ cat << 'CONFEOF' > "$PKG_DIR/hiveos/powgrid-tru-miner/h-config.sh"
 [[ -z $CUSTOM_TEMPLATE ]] && echo "No wallet address specified" && exit 1
 
 POOL_URL="${CUSTOM_URL:-wss://tru.powgrid.xyz/stratum}"
-[[ -z $POOL_URL ]] && POOL_URL="wss://tru.powgrid.xyz/stratum"
+[[ -z $POOL_URL || $POOL_URL == *"%URL%"* ]] && POOL_URL="wss://tru.powgrid.xyz/stratum"
 
 WALLET="$CUSTOM_TEMPLATE"
 WORKER="${CUSTOM_WORKER:-$WORKER_NAME}"
-[[ -z $WORKER ]] && WORKER="rig1"
+[[ -z $WORKER || $WORKER == "%WORKER_NAME%" ]] && WORKER="$(hostname -s 2>/dev/null || echo rig1)"
+
+# Strip unexpanded HiveOS placeholder flags if a stale flight sheet injected them
+SAN_USER_CONFIG="$CUSTOM_USER_CONFIG"
+SAN_USER_CONFIG="${SAN_USER_CONFIG//--pool %URL%/}"
+SAN_USER_CONFIG="${SAN_USER_CONFIG//-o %URL%/}"
+SAN_USER_CONFIG="${SAN_USER_CONFIG//%URL%/}"
+SAN_USER_CONFIG="${SAN_USER_CONFIG//--wallet %WAL%/}"
+SAN_USER_CONFIG="${SAN_USER_CONFIG//-u %WAL%/}"
+SAN_USER_CONFIG="${SAN_USER_CONFIG//%WAL%/}"
+SAN_USER_CONFIG="${SAN_USER_CONFIG//--worker %WORKER_NAME%/}"
+SAN_USER_CONFIG="${SAN_USER_CONFIG//-w %WORKER_NAME%/}"
+SAN_USER_CONFIG="${SAN_USER_CONFIG//%WORKER_NAME%/}"
+SAN_USER_CONFIG="$(echo "$SAN_USER_CONFIG" | xargs 2>/dev/null || echo "$SAN_USER_CONFIG")"
 
 mkdir -p $(dirname "$CUSTOM_CONFIG_FILENAME")
 
@@ -84,7 +97,7 @@ cat <<EOF > "$CUSTOM_CONFIG_FILENAME"
 POOL_URL="${POOL_URL}"
 WALLET="${WALLET}"
 WORKER="${WORKER}"
-USER_CONFIG="${CUSTOM_USER_CONFIG}"
+USER_CONFIG="${SAN_USER_CONFIG}"
 EOF
 
 echo "PowGrid TRU HiveOS config generated: $CUSTOM_CONFIG_FILENAME"
@@ -93,6 +106,7 @@ chmod +x "$PKG_DIR/hiveos/powgrid-tru-miner/h-config.sh"
 
 cat << 'RUNEOF' > "$PKG_DIR/hiveos/powgrid-tru-miner/h-run.sh"
 #!/usr/bin/env bash
+set -o pipefail
 cd `dirname $0`
 . h-manifest.conf
 
@@ -107,7 +121,7 @@ chmod +x ./powgrid-tru-gpu-miner 2>/dev/null || true
 
 ARGS="--pool ${POOL_URL} --wallet ${WALLET} --worker ${WORKER} --hiveos"
 
-if [[ ! -z "$USER_CONFIG" ]]; then
+if [[ -n "$USER_CONFIG" ]]; then
     ARGS="$ARGS $USER_CONFIG"
 fi
 

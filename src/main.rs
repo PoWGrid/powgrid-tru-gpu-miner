@@ -30,6 +30,27 @@ unsafe extern "C" {
 unsafe extern "system" {
     fn LoadLibraryA(lpLibFileName: *const std::ffi::c_char) -> *mut std::ffi::c_void;
     fn GetProcAddress(hModule: *mut std::ffi::c_void, lpProcName: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+    fn GetStdHandle(nStdHandle: u32) -> *mut std::ffi::c_void;
+    fn GetConsoleMode(hConsoleHandle: *mut std::ffi::c_void, lpMode: *mut u32) -> i32;
+    fn SetConsoleMode(hConsoleHandle: *mut std::ffi::c_void, dwMode: u32) -> i32;
+}
+
+#[cfg(windows)]
+fn disable_windows_quick_edit() {
+    const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6; // (DWORD)-10
+    const ENABLE_QUICK_EDIT_MODE: u32 = 0x0040;
+    const ENABLE_EXTENDED_FLAGS: u32 = 0x0080;
+    unsafe {
+        let handle = GetStdHandle(STD_INPUT_HANDLE);
+        if handle.is_null() || handle as isize == -1 {
+            return;
+        }
+        let mut mode: u32 = 0;
+        if GetConsoleMode(handle, &mut mode) != 0 {
+            let updated = (mode & !ENABLE_QUICK_EDIT_MODE) | ENABLE_EXTENDED_FLAGS;
+            let _ = SetConsoleMode(handle, updated);
+        }
+    }
 }
 
 #[inline]
@@ -54,18 +75,152 @@ pub struct GpuTelemetry {
     pub efficiency_mhw: Option<f64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerCapMode {
+    Hardware,
+    Software,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HwPowerResult {
+    Applied {
+        applied_w: u32,
+        clamped_from: Option<u32>,
+        bounds: Option<(u32, u32)>,
+    },
+    Failed {
+        reason: String,
+        target_w: u32,
+        bounds: Option<(u32, u32)>,
+        can_soft_cap: bool,
+    },
+}
+
+fn parse_watt_limits(raw: &str) -> Result<Vec<u32>, String> {
+    let mut vals = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim().trim_end_matches(['w', 'W']).trim();
+        if trimmed.is_empty() {
+            return Err(format!("Empty wattage entry in '--watt {}'", raw));
+        }
+        let w = trimmed
+            .parse::<u32>()
+            .map_err(|_| format!("Invalid wattage value '{}' in '--watt {}'", part.trim(), raw))?;
+        if w == 0 {
+            return Err("Wattage limit must be greater than 0W".to_string());
+        }
+        vals.push(w);
+    }
+    if vals.is_empty() {
+        return Err("No wattage limit provided".to_string());
+    }
+    Ok(vals)
+}
+
+fn watt_for_slot(limits: &[u32], slot_idx: usize) -> Option<u32> {
+    if limits.is_empty() {
+        None
+    } else if slot_idx < limits.len() {
+        Some(limits[slot_idx])
+    } else {
+        limits.last().copied()
+    }
+}
+
+fn clamp_watts_to_bounds(requested: u32, bounds: Option<(u32, u32)>) -> (u32, Option<u32>) {
+    match bounds {
+        Some((min_w, max_w)) if min_w <= max_w && min_w > 0 => {
+            let clamped = requested.clamp(min_w, max_w);
+            if clamped != requested {
+                (clamped, Some(requested))
+            } else {
+                (clamped, None)
+            }
+        }
+        _ => (requested, None),
+    }
+}
+
+fn nvidia_smi_output_indicates_error(stdout: &str, stderr: &str) -> bool {
+    let combined = format!("{}\n{}", stdout, stderr).to_lowercase();
+    [
+        "not supported",
+        "insufficient",
+        "permission",
+        "failed",
+        "unable",
+        "invalid",
+        "error",
+        "denied",
+    ]
+    .iter()
+    .any(|kw| combined.contains(kw))
+}
+
+fn nvml_error_reason(code: u32) -> String {
+    match code {
+        2 => "invalid power limit argument".to_string(),
+        3 => "hardware TDP control not supported on this GPU/driver".to_string(),
+        4 => "insufficient permissions (run as root/Administrator)".to_string(),
+        other => format!("NVML error code {}", other),
+    }
+}
+
+fn adjust_soft_duty(cur_duty: f64, measured_w: f64, target_w: u32) -> f64 {
+    if !measured_w.is_finite() || measured_w <= 5.0 || target_w == 0 {
+        return cur_duty.clamp(0.08, 1.0);
+    }
+    let ratio = (target_w as f64) / measured_w;
+    if (0.95..=1.05).contains(&ratio) {
+        return cur_duty.clamp(0.08, 1.0);
+    }
+    (cur_duty * (1.0 + 0.45 * (ratio - 1.0))).clamp(0.08, 1.0)
+}
+
+fn soft_sleep_duration(batch_elapsed: Duration, duty: f64) -> Duration {
+    if duty >= 0.999 {
+        return Duration::ZERO;
+    }
+    let d = duty.clamp(0.08, 1.0);
+    let active_s = batch_elapsed.as_secs_f64().clamp(0.002, 1.0);
+    let sleep_s = (active_s * (1.0 - d) / d).min(0.25);
+    Duration::from_secs_f64(sleep_s)
+}
+
 pub struct NvmlMonitor {
     pub device: *mut std::ffi::c_void,
+    pub pci_id: Option<String>,
     pub fn_temp: Option<unsafe extern "C" fn(*mut std::ffi::c_void, u32, *mut u32) -> u32>,
     pub fn_power: Option<unsafe extern "C" fn(*mut std::ffi::c_void, *mut u32) -> u32>,
     pub fn_set_power: Option<unsafe extern "C" fn(*mut std::ffi::c_void, u32) -> u32>,
+    pub fn_get_power_limit: Option<unsafe extern "C" fn(*mut std::ffi::c_void, *mut u32) -> u32>,
+    pub fn_get_enforced_power: Option<unsafe extern "C" fn(*mut std::ffi::c_void, *mut u32) -> u32>,
+    pub fn_get_power_constraints:
+        Option<unsafe extern "C" fn(*mut std::ffi::c_void, *mut u32, *mut u32) -> u32>,
 }
 
 unsafe impl Send for NvmlMonitor {}
 unsafe impl Sync for NvmlMonitor {}
 
 impl NvmlMonitor {
+    pub fn empty() -> Self {
+        Self {
+            device: std::ptr::null_mut(),
+            pci_id: None,
+            fn_temp: None,
+            fn_power: None,
+            fn_set_power: None,
+            fn_get_power_limit: None,
+            fn_get_enforced_power: None,
+            fn_get_power_constraints: None,
+        }
+    }
+
     pub fn new(device_id: u32) -> Self {
+        Self::new_with_pci(device_id, None)
+    }
+
+    pub fn new_with_pci(device_id: u32, pci_id: Option<&str>) -> Self {
         unsafe {
             #[cfg(unix)]
             let lib_name = b"libnvidia-ml.so.1\0";
@@ -73,50 +228,51 @@ impl NvmlMonitor {
             let lib_name = b"nvml.dll\0";
             let lib = load_lib(lib_name.as_ptr() as *const std::ffi::c_char);
             if lib.is_null() {
-                return Self {
-                    device: std::ptr::null_mut(),
-                    fn_temp: None,
-                    fn_power: None,
-                    fn_set_power: None,
-                };
+                return Self::empty();
             }
 
             let init_sym = load_sym(lib, b"nvmlInit_v2\0".as_ptr() as *const std::ffi::c_char);
             let get_handle_sym = load_sym(lib, b"nvmlDeviceGetHandleByIndex_v2\0".as_ptr() as *const std::ffi::c_char);
+            let get_by_pci_sym = load_sym(lib, b"nvmlDeviceGetHandleByPciBusId_v2\0".as_ptr() as *const std::ffi::c_char);
             let get_temp_sym = load_sym(lib, b"nvmlDeviceGetTemperature\0".as_ptr() as *const std::ffi::c_char);
             let get_power_sym = load_sym(lib, b"nvmlDeviceGetPowerUsage\0".as_ptr() as *const std::ffi::c_char);
             let set_power_sym = load_sym(lib, b"nvmlDeviceSetPowerManagementLimit\0".as_ptr() as *const std::ffi::c_char);
+            let get_limit_sym = load_sym(lib, b"nvmlDeviceGetPowerManagementLimit\0".as_ptr() as *const std::ffi::c_char);
+            let get_enforced_sym = load_sym(lib, b"nvmlDeviceGetEnforcedPowerLimit\0".as_ptr() as *const std::ffi::c_char);
+            let get_constraints_sym = load_sym(
+                lib,
+                b"nvmlDeviceGetPowerManagementLimitConstraints\0".as_ptr() as *const std::ffi::c_char,
+            );
 
-            if init_sym.is_null() || get_handle_sym.is_null() {
-                return Self {
-                    device: std::ptr::null_mut(),
-                    fn_temp: None,
-                    fn_power: None,
-                    fn_set_power: None,
-                };
+            if init_sym.is_null() || (get_handle_sym.is_null() && get_by_pci_sym.is_null()) {
+                return Self::empty();
             }
 
             let init_fn: unsafe extern "C" fn() -> u32 = std::mem::transmute(init_sym);
-            let get_handle_fn: unsafe extern "C" fn(u32, *mut *mut std::ffi::c_void) -> u32 =
-                std::mem::transmute(get_handle_sym);
-
             if init_fn() != 0 {
-                return Self {
-                    device: std::ptr::null_mut(),
-                    fn_temp: None,
-                    fn_power: None,
-                    fn_set_power: None,
-                };
+                return Self::empty();
             }
 
             let mut dev: *mut std::ffi::c_void = std::ptr::null_mut();
-            if get_handle_fn(device_id, &mut dev) != 0 || dev.is_null() {
-                return Self {
-                    device: std::ptr::null_mut(),
-                    fn_temp: None,
-                    fn_power: None,
-                    fn_set_power: None,
-                };
+            let clean_pci = pci_id.map(str::trim).filter(|s| !s.is_empty());
+
+            // Match CUDA PCI bus ID first so mixed iGPU/multi-GPU rigs never map the wrong thermal/power handle.
+            if let (Some(pci), false) = (clean_pci, get_by_pci_sym.is_null()) {
+                if let Ok(c_pci) = std::ffi::CString::new(pci) {
+                    let get_by_pci_fn: unsafe extern "C" fn(*const std::ffi::c_char, *mut *mut std::ffi::c_void) -> u32 =
+                        std::mem::transmute(get_by_pci_sym);
+                    let _ = get_by_pci_fn(c_pci.as_ptr(), &mut dev);
+                }
+            }
+
+            if dev.is_null() && !get_handle_sym.is_null() {
+                let get_handle_fn: unsafe extern "C" fn(u32, *mut *mut std::ffi::c_void) -> u32 =
+                    std::mem::transmute(get_handle_sym);
+                let _ = get_handle_fn(device_id, &mut dev);
+            }
+
+            if dev.is_null() {
+                return Self::empty();
             }
 
             let fn_temp = if !get_temp_sym.is_null() {
@@ -137,36 +293,150 @@ impl NvmlMonitor {
                 None
             };
 
+            let fn_get_power_limit = if !get_limit_sym.is_null() {
+                Some(std::mem::transmute(get_limit_sym))
+            } else {
+                None
+            };
+
+            let fn_get_enforced_power = if !get_enforced_sym.is_null() {
+                Some(std::mem::transmute(get_enforced_sym))
+            } else {
+                None
+            };
+
+            let fn_get_power_constraints = if !get_constraints_sym.is_null() {
+                Some(std::mem::transmute(get_constraints_sym))
+            } else {
+                None
+            };
+
             Self {
                 device: dev,
+                pci_id: clean_pci.map(str::to_string),
                 fn_temp,
                 fn_power,
                 fn_set_power,
+                fn_get_power_limit,
+                fn_get_enforced_power,
+                fn_get_power_constraints,
             }
         }
     }
 
-    pub fn apply_power_limit(&self, device_id: u32, watts: u32) -> bool {
-        let mut success = false;
-        if let Some(f) = self.fn_set_power {
-            if !self.device.is_null() {
-                let res = unsafe { f(self.device, watts * 1000) };
-                if res == 0 {
-                    success = true;
-                }
+    pub fn power_limit_bounds_watts(&self) -> Option<(u32, u32)> {
+        if self.device.is_null() {
+            return None;
+        }
+        let f = self.fn_get_power_constraints?;
+        let mut min_mw = 0u32;
+        let mut max_mw = 0u32;
+        if unsafe { f(self.device, &mut min_mw, &mut max_mw) } == 0 && max_mw >= min_mw && max_mw >= 1000 {
+            let min_w = ((min_mw as u64 + 999) / 1000).max(1) as u32;
+            let max_w = (max_mw / 1000).max(min_w);
+            Some((min_w, max_w))
+        } else {
+            None
+        }
+    }
+
+    pub fn current_power_limit_watts(&self) -> Option<u32> {
+        if self.device.is_null() {
+            return None;
+        }
+        if let Some(f) = self.fn_get_enforced_power {
+            let mut mw = 0u32;
+            if unsafe { f(self.device, &mut mw) } == 0 && mw > 0 {
+                return Some((mw + 500) / 1000);
             }
         }
-        if !success {
+        if let Some(f) = self.fn_get_power_limit {
+            let mut mw = 0u32;
+            if unsafe { f(self.device, &mut mw) } == 0 && mw > 0 {
+                return Some((mw + 500) / 1000);
+            }
+        }
+        None
+    }
+
+    pub fn apply_power_limit(&self, device_id: u32, requested_w: u32) -> HwPowerResult {
+        let bounds = self.power_limit_bounds_watts();
+        let (target_w, clamped_from) = clamp_watts_to_bounds(requested_w, bounds);
+        let can_soft_cap = !self.device.is_null() && self.fn_power.is_some();
+
+        let mut nvml_code: Option<u32> = None;
+        let mut reason = "NVML power control unavailable".to_string();
+
+        if let (Some(f), false) = (self.fn_set_power, self.device.is_null()) {
+            let mw = target_w.saturating_mul(1000);
+            let res = unsafe { f(self.device, mw) };
+            nvml_code = Some(res);
+            if res == 0 {
+                let verified_w = self.current_power_limit_watts();
+                if verified_w.map_or(true, |ew| (ew as i32 - target_w as i32).abs() <= 2) {
+                    return HwPowerResult::Applied {
+                        applied_w: verified_w.unwrap_or(target_w),
+                        clamped_from,
+                        bounds,
+                    };
+                }
+                reason = format!(
+                    "driver kept enforced limit at {}W instead of {}W",
+                    verified_w.unwrap_or(0),
+                    target_w
+                );
+            } else {
+                reason = nvml_error_reason(res);
+            }
+        }
+
+        // Skip nvidia-smi -pl when NVML explicitly reported NOT_SUPPORTED; otherwise validate output + readback.
+        if nvml_code != Some(3) {
+            let target_id = self
+                .pci_id
+                .clone()
+                .unwrap_or_else(|| device_id.to_string());
             if let Ok(output) = std::process::Command::new("nvidia-smi")
-                .args(&["-i", &device_id.to_string(), "-pl", &watts.to_string()])
+                .args(&["-i", &target_id, "-pl", &target_w.to_string()])
                 .output()
             {
-                if output.status.success() {
-                    success = true;
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let text_ok = !nvidia_smi_output_indicates_error(&stdout, &stderr);
+                if output.status.success() && text_ok {
+                    let verified_w = self.current_power_limit_watts();
+                    if verified_w.map_or(true, |ew| (ew as i32 - target_w as i32).abs() <= 2) {
+                        return HwPowerResult::Applied {
+                            applied_w: verified_w.unwrap_or(target_w),
+                            clamped_from,
+                            bounds,
+                        };
+                    }
+                    reason = format!(
+                        "enforced power limit remained {}W after nvidia-smi -pl {}",
+                        verified_w.unwrap_or(0),
+                        target_w
+                    );
+                } else {
+                    let first_err = stderr
+                        .lines()
+                        .chain(stdout.lines())
+                        .map(str::trim)
+                        .find(|l| !l.is_empty() && !l.eq_ignore_ascii_case("all done."))
+                        .unwrap_or("");
+                    if !first_err.is_empty() {
+                        reason = format!("{} ({})", reason, first_err);
+                    }
                 }
             }
         }
-        success
+
+        HwPowerResult::Failed {
+            reason,
+            target_w,
+            bounds,
+            can_soft_cap,
+        }
     }
 
     pub fn sample(&self, current_mhs: f64) -> GpuTelemetry {
@@ -217,6 +487,8 @@ pub struct GpuDeviceTelemetry {
     pub current_mhs: f64,
     pub total_hashes: u64,
     pub last_tick_hashes: u64,
+    pub applied_power_cap: Option<(u32, PowerCapMode)>,
+    pub soft_duty_bits: Arc<AtomicU64>,
 }
 
 pub struct Dashboard {
@@ -234,7 +506,7 @@ pub struct Dashboard {
     pub rejected_shares: u64,
     pub worker_diff: f64,
     pub events: VecDeque<String>,
-    pub power_cap: Option<u32>,
+    pub ws_connected: Arc<AtomicBool>,
 }
 
 use unicode_width::UnicodeWidthChar;
@@ -334,6 +606,15 @@ extern "C" fn sigwinch_handler(_: libc::c_int) {
     RESIZE_EVENT.store(true, Ordering::Relaxed);
 }
 
+fn format_cap_suffix(cap: Option<(u32, PowerCapMode)>, spaced: bool) -> String {
+    let sep = if spaced { " / " } else { "/" };
+    match cap {
+        Some((w, PowerCapMode::Hardware)) => format!("{}{}W", sep, w),
+        Some((w, PowerCapMode::Software)) => format!("{}~{}W", sep, w),
+        None => String::new(),
+    }
+}
+
 impl Dashboard {
     pub fn new(
         gpus: Vec<GpuDeviceTelemetry>,
@@ -348,7 +629,7 @@ impl Dashboard {
         if is_tty {
             #[cfg(unix)]
             unsafe {
-                libc::signal(libc::SIGWINCH, sigwinch_handler as usize);
+                libc::signal(libc::SIGWINCH, sigwinch_handler as *const () as usize);
             }
             print!("\x1b[?1049h\x1b[?7l\x1b[2J\x1b[H\x1b[?25l");
             std::io::stdout().flush().ok();
@@ -369,12 +650,8 @@ impl Dashboard {
             rejected_shares: 0,
             worker_diff: 1.0,
             events: VecDeque::with_capacity(8),
-            power_cap: None,
+            ws_connected: Arc::new(AtomicBool::new(false)),
         }
-    }
-
-    pub fn set_power_cap(&mut self, cap: u32) {
-        self.power_cap = Some(cap);
     }
 
     pub fn add_event(&mut self, ev: String) {
@@ -418,9 +695,11 @@ impl Dashboard {
                 let gpu_info_str = if self.gpus.len() > 1 {
                     format!(" [{}]", gpu_summary.join(", "))
                 } else if !self.gpus.is_empty() {
-                    let tele = self.gpus[0].nvml.sample(self.gpus[0].current_mhs);
+                    let g0 = &self.gpus[0];
+                    let tele = g0.nvml.sample(g0.current_mhs);
+                    let cap_sfx = format_cap_suffix(g0.applied_power_cap, true);
                     match (tele.temp_c, tele.power_w) {
-                        (Some(t), Some(w)) => format!(" | {}°C, {:.1}W", t, w),
+                        (Some(t), Some(w)) => format!(" | {}°C, {:.1}W{}", t, w, cap_sfx),
                         (Some(t), None) => format!(" | {}°C", t),
                         _ => String::new(),
                     }
@@ -479,11 +758,6 @@ impl Dashboard {
             self.active_wallet.clone()
         };
 
-        let cap_str = match self.power_cap {
-            Some(cap) => format!(" / {}W", cap),
-            None => String::new(),
-        };
-
         let mut out = String::with_capacity(4096);
         if RESIZE_EVENT.swap(false, Ordering::Relaxed) {
             out.push_str("\x1b[2J\x1b[H");
@@ -497,7 +771,7 @@ impl Dashboard {
 
         out.push_str(&border_top);
         if self.is_pool_mode {
-            out.push_str(&box_row("\x1b[1;36m► POWGRID TRU ($TRU) HIGH-PERFORMANCE TRUHASH GPU MINER v1.3.4\x1b[0m", 74));
+            out.push_str(&box_row("\x1b[1;36m► POWGRID TRU ($TRU) HIGH-PERFORMANCE TRUHASH GPU MINER v1.3.5\x1b[0m", 74));
         } else {
             out.push_str(&box_row("\x1b[1;36m► TRU FAT MINER ($TRU) HIGH-SPEED SOLO GPU ENGINE v2.3\x1b[0m", 74));
         }
@@ -508,10 +782,16 @@ impl Dashboard {
             self.pool_url.clone()
         };
 
+        let status_display = if self.ws_connected.load(Ordering::Relaxed) {
+            "\x1b[90mStatus:\x1b[0m \x1b[1;32m● ONLINE (Connected)\x1b[0m"
+        } else {
+            "\x1b[90mStatus:\x1b[0m \x1b[1;33m● CONNECTING...\x1b[0m"
+        };
+
         out.push_str(&two_col_row(
             &format!("\x1b[90mPool:\x1b[0m \x1b[1;37m{}\x1b[0m", pool_display),
             39,
-            "\x1b[90mStatus:\x1b[0m \x1b[1;32m● ONLINE (Connected)\x1b[0m",
+            status_display,
             74,
         ));
 
@@ -572,6 +852,7 @@ impl Dashboard {
                 74,
             ));
 
+            let cap_str = format_cap_suffix(gpu.applied_power_cap, true);
             let tele_line = match (tele.temp_c, tele.power_w, tele.efficiency_mhw) {
                 (Some(t), Some(w), Some(eff)) => {
                     let temp_color = if t < 70 { "\x1b[1;32m" } else if t < 83 { "\x1b[1;33m" } else { "\x1b[1;31m" };
@@ -604,7 +885,10 @@ impl Dashboard {
                     &gpu.name
                 };
                 let tele_str = match (tele.temp_c, tele.power_w) {
-                    (Some(t), Some(w)) => format!("{}°C {:.0}W", t, w),
+                    (Some(t), Some(w)) => {
+                        let cap_sfx = format_cap_suffix(gpu.applied_power_cap, false);
+                        format!("{}°C {:.0}W{}", t, w, cap_sfx)
+                    }
                     (Some(t), None) => format!("{}°C", t),
                     _ => "N/A".to_string(),
                 };
@@ -732,6 +1016,7 @@ struct CudaMiningResult {
 unsafe extern "C" {
     fn cuda_miner_get_device_count(out_count: *mut i32) -> i32;
     fn cuda_miner_get_device_info(device_id: i32, out_info: *mut CudaDeviceInfo) -> i32;
+    fn cuda_miner_get_pci_bus_id(device_id: i32, out_pci: *mut std::ffi::c_char, out_len: i32) -> i32;
     fn cuda_miner_init(device_id: i32) -> i32;
     fn cuda_miner_search_device(
         device_id: i32,
@@ -941,6 +1226,121 @@ pub struct ActiveJob {
     pub midstate: [u32; 8],
     pub target_le: [u8; 32],
     pub diff: f64,
+    pub coinb1: Vec<u8>,
+    pub coinb2: Vec<u8>,
+    pub merkle_branch: Vec<[u8; 32]>,
+}
+
+fn double_sha256(data: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let h1 = Sha256::digest(data);
+    Sha256::digest(&h1).into()
+}
+
+fn format_extranonce2(gpu_rank: u32, counter: u64) -> String {
+    let hi = (gpu_rank & 0xFFFF) as u16;
+    let lo = counter & 0xFFFF_FFFF_FFFFu64;
+    format!("{:04x}{:012x}", hi, lo)
+}
+
+fn parse_extranonce_material(
+    coinb1_hex: Option<&str>,
+    coinb2_hex: Option<&str>,
+    branch_vals: Option<&[Value]>,
+) -> (Vec<u8>, Vec<u8>, Vec<[u8; 32]>) {
+    let (Some(c1_s), Some(c2_s)) = (coinb1_hex, coinb2_hex) else {
+        return (Vec::new(), Vec::new(), Vec::new());
+    };
+    if c1_s.is_empty() || c2_s.is_empty() {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    let (Ok(c1), Ok(c2)) = (hex::decode(c1_s), hex::decode(c2_s)) else {
+        return (Vec::new(), Vec::new(), Vec::new());
+    };
+    let mut branch = Vec::new();
+    if let Some(arr) = branch_vals {
+        for v in arr {
+            let Some(s) = v.as_str() else {
+                return (Vec::new(), Vec::new(), Vec::new());
+            };
+            let mut buf = [0u8; 32];
+            if hex::decode_to_slice(s, &mut buf).is_err() {
+                return (Vec::new(), Vec::new(), Vec::new());
+            }
+            branch.push(buf);
+        }
+    }
+    (c1, c2, branch)
+}
+
+/// Evaluates the 32-byte little-endian Merkle root (`header80[36..68]`) for a 16-char ASCII hex `extranonce2`.
+fn evaluate_extranonce2_merkle_le(
+    coinb1: &[u8],
+    coinb2: &[u8],
+    branch: &[[u8; 32]],
+    en2_ascii: &str,
+) -> [u8; 32] {
+    let en2_bytes = en2_ascii.as_bytes();
+    let mut bin_tx = Vec::with_capacity(coinb1.len() + en2_bytes.len() + coinb2.len());
+    bin_tx.extend_from_slice(coinb1);
+    bin_tx.extend_from_slice(en2_bytes);
+    bin_tx.extend_from_slice(coinb2);
+
+    let mut current = double_sha256(&bin_tx);
+    for sibling in branch {
+        let mut ascii_buf = [0u8; 128];
+        hex::encode_to_slice(current, &mut ascii_buf[0..64]).expect("hex encode left");
+        hex::encode_to_slice(sibling, &mut ascii_buf[64..128]).expect("hex encode right");
+        current = double_sha256(&ascii_buf);
+    }
+    current.reverse();
+    current
+}
+
+fn build_active_job(
+    job_id: String,
+    height: u32,
+    bits_hex: String,
+    header_hex: &str,
+    diff: f64,
+    target_le: [u8; 32],
+    coinb1_hex: Option<&str>,
+    coinb2_hex: Option<&str>,
+    branch_vals: Option<&[Value]>,
+) -> Option<ActiveJob> {
+    let hbytes = hex::decode(header_hex).ok()?;
+    if hbytes.len() < 76 {
+        return None;
+    }
+    let mut h80 = [0u8; 80];
+    h80[0..76].copy_from_slice(&hbytes[0..76]);
+    let midstate = compute_midstate(&h80[0..64]);
+    let (mut coinb1, mut coinb2, mut merkle_branch) =
+        parse_extranonce_material(coinb1_hex, coinb2_hex, branch_vals);
+
+    // Verify zero extranonce2 matches template header Merkle root before enabling local rolling
+    if !coinb1.is_empty() && !coinb2.is_empty() {
+        let zero_merkle =
+            evaluate_extranonce2_merkle_le(&coinb1, &coinb2, &merkle_branch, "0000000000000000");
+        if zero_merkle != h80[36..68] {
+            coinb1.clear();
+            coinb2.clear();
+            merkle_branch.clear();
+        }
+    }
+
+    Some(ActiveJob {
+        job_id,
+        height,
+        bits_hex,
+        header80: h80,
+        midstate,
+        target_le,
+        diff,
+        coinb1,
+        coinb2,
+        merkle_branch,
+    })
 }
 
 pub fn is_valid_tru_address(addr: &str) -> bool {
@@ -962,6 +1362,7 @@ pub struct ShareSubmission {
     pub job_id: String,
     pub nonce: u32,
     pub ntime: u32,
+    pub extranonce2: String,
     pub hashrate: f64,
     pub is_block: bool,
     pub height: u32,
@@ -973,14 +1374,6 @@ pub enum PoolFeedback {
     BlockFound { height: u32 },
     NewDiff { diff: f64 },
     StatusEvent { message: String },
-}
-
-fn rand_u32() -> u32 {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    (now & 0xffffffff) as u32
 }
 
 async fn connect_ws_fast(
@@ -997,7 +1390,13 @@ async fn connect_ws_fast(
     let is_tls = uri.scheme_str() == Some("wss");
     let port = uri.port_u16().unwrap_or(if is_tls { 443 } else { 80 });
 
-    let addrs = tokio::net::lookup_host((host, port)).await?;
+    let addrs = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "DNS lookup timed out"))??;
+
     let mut sorted_addrs: Vec<std::net::SocketAddr> = Vec::new();
     let mut v6_addrs: Vec<std::net::SocketAddr> = Vec::new();
     for a in addrs {
@@ -1024,8 +1423,24 @@ async fn connect_ws_fast(
     }
 
     let tcp = connected_tcp.ok_or_else(|| last_err.unwrap_or_else(|| "No address resolved".to_string()))?;
-    let res = tokio_tungstenite::client_async_tls(url_str, tcp).await?;
+    let res = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio_tungstenite::client_async_tls(url_str, tcp),
+    )
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "TLS/WebSocket handshake timed out"))??;
     Ok(res)
+}
+
+async fn send_ws_msg<S, E>(write: &mut S, msg: tokio_tungstenite::tungstenite::Message) -> bool
+where
+    S: futures_util::Sink<tokio_tungstenite::tungstenite::Message, Error = E> + Unpin,
+{
+    use futures_util::SinkExt;
+    matches!(
+        tokio::time::timeout(Duration::from_secs(10), write.send(msg)).await,
+        Ok(Ok(()))
+    )
 }
 
 fn run_wss_client(
@@ -1035,6 +1450,7 @@ fn run_wss_client(
     job_slot: Arc<RwLock<Option<ActiveJob>>>,
     mut share_rx: tokio::sync::mpsc::UnboundedReceiver<ShareSubmission>,
     feedback_tx: Sender<PoolFeedback>,
+    ws_connected: Arc<AtomicBool>,
 ) {
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1050,10 +1466,11 @@ fn run_wss_client(
     };
 
     rt.block_on(async move {
-        use futures_util::{SinkExt, StreamExt};
+        use futures_util::StreamExt;
         let user_pass = format!("{}.{}", wallet_addr, worker_name);
 
         while RUNNING.load(Ordering::Relaxed) {
+            ws_connected.store(false, Ordering::Relaxed);
             let _ = feedback_tx.send(PoolFeedback::StatusEvent {
                 message: format!("[{}] 🌐 Connecting to Stratum WSS: {}", get_time_str(), wss_url),
             });
@@ -1070,9 +1487,14 @@ fn run_wss_client(
                     let sub_req = json!({
                         "id": 1,
                         "method": "mining.subscribe",
-                        "params": ["powgrid-tru-gpu-miner/1.2", null]
+                        "params": ["powgrid-tru-gpu-miner/1.3.5", null]
                     });
-                    if write.send(tokio_tungstenite::tungstenite::Message::Text(sub_req.to_string().into())).await.is_err() {
+                    if !send_ws_msg(
+                        &mut write,
+                        tokio_tungstenite::tungstenite::Message::Text(sub_req.to_string().into()),
+                    )
+                    .await
+                    {
                         tokio::time::sleep(Duration::from_secs(2)).await;
                         continue;
                     }
@@ -1083,7 +1505,12 @@ fn run_wss_client(
                         "method": "mining.authorize",
                         "params": [user_pass.clone(), "x"]
                     });
-                    if write.send(tokio_tungstenite::tungstenite::Message::Text(auth_req.to_string().into())).await.is_err() {
+                    if !send_ws_msg(
+                        &mut write,
+                        tokio_tungstenite::tungstenite::Message::Text(auth_req.to_string().into()),
+                    )
+                    .await
+                    {
                         tokio::time::sleep(Duration::from_secs(2)).await;
                         continue;
                     }
@@ -1092,6 +1519,7 @@ fn run_wss_client(
                     let diff_clone = Arc::clone(&current_diff);
                     let job_slot_clone = Arc::clone(&job_slot);
                     let feedback_clone = feedback_tx.clone();
+                    let ws_connected_read = Arc::clone(&ws_connected);
                     let pending_submits = Arc::new(Mutex::new(HashMap::<u64, (bool, u32)>::new()));
                     let pending_submits_read = Arc::clone(&pending_submits);
                     let (pong_tx, mut pong_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
@@ -1100,7 +1528,24 @@ fn run_wss_client(
                     while share_rx.try_recv().is_ok() {}
 
                     let mut read_task = tokio::spawn(async move {
-                        while let Some(msg_res) = read.next().await {
+                        loop {
+                            let next_frame = tokio::time::timeout(
+                                Duration::from_secs(55),
+                                read.next(),
+                            )
+                            .await;
+                            let Some(msg_res) = (match next_frame {
+                                Ok(opt) => opt,
+                                Err(_) => {
+                                    let _ = feedback_clone.send(PoolFeedback::StatusEvent {
+                                        message: format!("[{}] ⚠️ WSS read watchdog timeout (55s idle), reconnecting...", get_time_str()),
+                                    });
+                                    break;
+                                }
+                            }) else {
+                                break;
+                            };
+
                             match msg_res {
                                 Ok(tokio_tungstenite::tungstenite::Message::Text(txt)) => {
                                     if let Ok(v) = serde_json::from_str::<Value>(&txt) {
@@ -1121,46 +1566,39 @@ fn run_wss_client(
                                                     }
                                                 }
                                             } else if method == "mining.notify" {
+                                                ws_connected_read.store(true, Ordering::Relaxed);
                                                 if let Some(params) = v.get("params").and_then(|p| p.as_array()) {
                                                     let job_id = params.get(0).and_then(|x| x.as_str()).unwrap_or("").to_string();
                                                     let bits_str = params.get(4).and_then(|x| x.as_str()).unwrap_or("1d00ffff").to_string();
                                                     let header_hex = params.get(7).and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                                    let d = params
+                                                        .get(5)
+                                                        .and_then(|x| x.as_f64())
+                                                        .or_else(|| diff_clone.read().ok().map(|r| *r))
+                                                        .unwrap_or(1.0);
+                                                    let target_le = diff_to_target_le(d);
+                                                    let height = job_id.split('_').next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
 
-                                                    if let Ok(hbytes) = hex::decode(&header_hex) {
-                                                        if hbytes.len() >= 76 {
-                                                            let mut h80 = [0u8; 80];
-                                                            h80[0..76].copy_from_slice(&hbytes[0..76]);
-                                                            let midstate = compute_midstate(&h80[0..64]);
-                                                            let d = params
-                                                                .get(5)
-                                                                .and_then(|x| x.as_f64())
-                                                                .or_else(|| diff_clone.read().ok().map(|r| *r))
-                                                                .unwrap_or(1.0);
-                                                            if let Ok(mut w) = diff_clone.write() {
-                                                                *w = d;
-                                                            }
-                                                            let target_le = diff_to_target_le(d);
-
-                                                            let height = job_id.split('_').next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-
-                                                            let job = ActiveJob {
-                                                                job_id: job_id.clone(),
-                                                                height,
-                                                                bits_hex: bits_str,
-                                                                header80: h80,
-                                                                midstate,
-                                                                target_le,
-                                                                diff: d,
-                                                            };
-
-                                                            if let Ok(mut lock) = job_slot_clone.write() {
-                                                                *lock = Some(job);
-                                                            }
-
-                                                            let _ = feedback_clone.send(PoolFeedback::StatusEvent {
-                                                                message: format!("[{}] ⚡ New block #{} work template (diff: {:.2})", get_time_str(), height, d),
-                                                            });
+                                                    if let Some(job) = build_active_job(
+                                                        job_id.clone(),
+                                                        height,
+                                                        bits_str,
+                                                        &header_hex,
+                                                        d,
+                                                        target_le,
+                                                        params.get(8).and_then(|x| x.as_str()),
+                                                        params.get(9).and_then(|x| x.as_str()),
+                                                        params.get(10).and_then(|x| x.as_array()).map(|v| v.as_slice()),
+                                                    ) {
+                                                        if let Ok(mut w) = diff_clone.write() {
+                                                            *w = d;
                                                         }
+                                                        if let Ok(mut lock) = job_slot_clone.write() {
+                                                            *lock = Some(job);
+                                                        }
+                                                        let _ = feedback_clone.send(PoolFeedback::StatusEvent {
+                                                            message: format!("[{}] ⚡ New block #{} work template (diff: {:.2})", get_time_str(), height, d),
+                                                        });
                                                     }
                                                 }
                                             } else if method == "client.show_message" {
@@ -1176,7 +1614,16 @@ fn run_wss_client(
                                                 }
                                             }
                                         } else if let Some(id) = v.get("id").and_then(|i| i.as_u64()) {
-                                            if id >= 10 {
+                                            if id == 2 {
+                                                let auth_ok = v.get("result").and_then(|r| r.as_bool()).unwrap_or(false);
+                                                ws_connected_read.store(auth_ok, Ordering::Relaxed);
+                                                if !auth_ok {
+                                                    let reason = v.get("error").map(|e| e.to_string()).unwrap_or_else(|| "unauthorized".to_string());
+                                                    let _ = feedback_clone.send(PoolFeedback::StatusEvent {
+                                                        message: format!("[{}] ❌ Worker authorization failed: {}", get_time_str(), reason),
+                                                    });
+                                                }
+                                            } else if id >= 10 {
                                                 let result = v.get("result").and_then(|r| r.as_bool()).unwrap_or(false);
                                                 let pending = pending_submits_read.lock().ok().and_then(|mut m| m.remove(&id));
                                                 if result {
@@ -1215,12 +1662,7 @@ fn run_wss_client(
                     let user_pass_submit = user_pass.clone();
                     let mut req_id = 10u64;
                     tokio::select! {
-                        _ = &mut read_task => {
-                            let _ = feedback_tx.send(PoolFeedback::StatusEvent {
-                                message: format!("[{}] ⚠️ WSS disconnected, reconnecting in 2s...", get_time_str()),
-                            });
-                            tokio::time::sleep(Duration::from_secs(2)).await;
-                        }
+                        _ = &mut read_task => {}
                         _ = async {
                             let mut ping_interval = tokio::time::interval(Duration::from_secs(20));
                             ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1229,12 +1671,12 @@ fn run_wss_client(
                             loop {
                                 tokio::select! {
                                     Some(pong_data) = pong_rx.recv() => {
-                                        if write.send(tokio_tungstenite::tungstenite::Message::Pong(pong_data.into())).await.is_err() {
+                                        if !send_ws_msg(&mut write, tokio_tungstenite::tungstenite::Message::Pong(pong_data.into())).await {
                                             break;
                                         }
                                     }
                                     _ = ping_interval.tick() => {
-                                        if write.send(tokio_tungstenite::tungstenite::Message::Ping(vec![].into())).await.is_err() {
+                                        if !send_ws_msg(&mut write, tokio_tungstenite::tungstenite::Message::Ping(vec![].into())).await {
                                             break;
                                         }
                                     }
@@ -1256,12 +1698,17 @@ fn run_wss_client(
                                             "params": [
                                                 user_pass_submit,
                                                 share.job_id,
-                                                "",
+                                                share.extranonce2,
                                                 format!("0x{:08x}", share.ntime),
                                                 format!("0x{:08x}", share.nonce)
                                             ]
                                         });
-                                        if write.send(tokio_tungstenite::tungstenite::Message::Text(submit_msg.to_string().into())).await.is_err() {
+                                        if !send_ws_msg(
+                                            &mut write,
+                                            tokio_tungstenite::tungstenite::Message::Text(submit_msg.to_string().into()),
+                                        )
+                                        .await
+                                        {
                                             break;
                                         }
                                     }
@@ -1269,8 +1716,14 @@ fn run_wss_client(
                             }
                         } => {}
                     }
+                    ws_connected.store(false, Ordering::Relaxed);
+                    let _ = feedback_tx.send(PoolFeedback::StatusEvent {
+                        message: format!("[{}] ⚠️ WSS disconnected, reconnecting in 2s...", get_time_str()),
+                    });
+                    tokio::time::sleep(Duration::from_secs(2)).await;
                 }
                 Err(e) => {
+                    ws_connected.store(false, Ordering::Relaxed);
                     let _ = feedback_tx.send(PoolFeedback::StatusEvent {
                         message: format!("[{}] ❌ WSS connect failed: {}, retrying in 2s...", get_time_str(), e),
                     });
@@ -1288,6 +1741,7 @@ fn run_http_client(
     job_slot: Arc<RwLock<Option<ActiveJob>>>,
     mut share_rx: tokio::sync::mpsc::UnboundedReceiver<ShareSubmission>,
     feedback_tx: Sender<PoolFeedback>,
+    ws_connected: Arc<AtomicBool>,
 ) {
     let template_url = format!("{}/api/pool/template?address={}&worker={}", pool_url, wallet_addr, worker_name);
     let submit_url = format!("{}/api/pool/submit", pool_url);
@@ -1302,6 +1756,7 @@ fn run_http_client(
                 "miner": wallet_addr,
                 "worker": worker_name,
                 "job_id": share.job_id,
+                "extranonce2": share.extranonce2,
                 "nonce": share.nonce,
                 "ntime": share.ntime,
                 "hashrate": share.hashrate,
@@ -1339,45 +1794,40 @@ fn run_http_client(
         // 2. Poll template every 2s or when job is empty
         if current_job_id.is_empty() || last_fetch.elapsed() >= Duration::from_millis(2000) {
             last_fetch = Instant::now();
-            if let Ok(resp) = ureq::get(&template_url).timeout(Duration::from_millis(3000)).call() {
-                if let Ok(tpl) = resp.into_json::<Value>() {
-                    let new_job_id = tpl["jobId"].as_str().unwrap_or("").to_string();
-                    let height = tpl["height"].as_u64().unwrap_or(0) as u32;
-                    let bits_hex = tpl["bitsHex"].as_str().unwrap_or("1d00ffff").to_string();
-                    let header_hex = tpl["headerHex"].as_str().unwrap_or("").to_string();
-                    let worker_diff = tpl["workerDifficulty"].as_f64().unwrap_or(1.0);
+            match ureq::get(&template_url).timeout(Duration::from_millis(3000)).call() {
+                Ok(resp) => {
+                    ws_connected.store(true, Ordering::Relaxed);
+                    if let Ok(tpl) = resp.into_json::<Value>() {
+                        let new_job_id = tpl["jobId"].as_str().unwrap_or("").to_string();
+                        let height = tpl["height"].as_u64().unwrap_or(0) as u32;
+                        let bits_hex = tpl["bitsHex"].as_str().unwrap_or("1d00ffff").to_string();
+                        let header_hex = tpl["headerHex"].as_str().unwrap_or("").to_string();
+                        let worker_diff = tpl["workerDifficulty"].as_f64().unwrap_or(1.0);
 
-                    if new_job_id != current_job_id && !header_hex.is_empty() {
-                        current_job_id = new_job_id.clone();
-                        if let Ok(hbytes) = hex::decode(&header_hex) {
-                            if hbytes.len() >= 76 {
-                                let mut h80 = [0u8; 80];
-                                h80[0..76].copy_from_slice(&hbytes[0..76]);
-                                let midstate = compute_midstate(&h80[0..64]);
-
-                                let mut target_le = diff_to_target_le(worker_diff);
-                                if let Some(th) = tpl["targetHex"].as_str() {
-                                    if let Ok(tb) = hex::decode(th) {
-                                        if tb.len() == 32 {
-                                            target_le.copy_from_slice(&tb);
-                                        }
+                        if new_job_id != current_job_id && !header_hex.is_empty() {
+                            current_job_id = new_job_id.clone();
+                            let mut target_le = diff_to_target_le(worker_diff);
+                            if let Some(th) = tpl["targetHex"].as_str() {
+                                if let Ok(tb) = hex::decode(th) {
+                                    if tb.len() == 32 {
+                                        target_le.copy_from_slice(&tb);
                                     }
                                 }
-
-                                let job = ActiveJob {
-                                    job_id: new_job_id,
-                                    height,
-                                    bits_hex,
-                                    header80: h80,
-                                    midstate,
-                                    target_le,
-                                    diff: worker_diff,
-                                };
-
+                            }
+                            if let Some(job) = build_active_job(
+                                new_job_id,
+                                height,
+                                bits_hex,
+                                &header_hex,
+                                worker_diff,
+                                target_le,
+                                tpl["coinb1Hex"].as_str(),
+                                tpl["coinb2Hex"].as_str(),
+                                tpl["merkleBranch"].as_array().map(|v| v.as_slice()),
+                            ) {
                                 if let Ok(mut lock) = job_slot.write() {
                                     *lock = Some(job);
                                 }
-
                                 let _ = feedback_tx.send(PoolFeedback::NewDiff { diff: worker_diff });
                                 let _ = feedback_tx.send(PoolFeedback::StatusEvent {
                                     message: format!("[{}] ⚡ New block #{} work template (diff: {:.2})", get_time_str(), height, worker_diff),
@@ -1386,14 +1836,21 @@ fn run_http_client(
                         }
                     }
                 }
+                Err(_) => {
+                    ws_connected.store(false, Ordering::Relaxed);
+                }
             }
         }
 
         thread::sleep(Duration::from_millis(10));
     }
+    ws_connected.store(false, Ordering::Relaxed);
 }
 
 fn main() {
+    #[cfg(windows)]
+    disable_windows_quick_edit();
+
     // Ensure deterministic CUDA device ordering matching NVML and PCI topology
     if std::env::var("CUDA_DEVICE_ORDER").is_err() {
         std::env::set_var("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
@@ -1406,7 +1863,7 @@ fn main() {
     let mut selected_devices_arg: Option<String> = None;
     let mut preset = "auto".to_string();
     let mut manual_batch_size: Option<u32> = None;
-    let mut manual_watt_limit: Option<u32> = None;
+    let mut manual_watt_limits: Vec<u32> = Vec::new();
     let mut force_http = false;
     let mut is_hiveos = false;
     let mut emulate_gpus: Option<String> = None;
@@ -1445,8 +1902,12 @@ fn main() {
                 i += 1;
             }
             "--watt" | "--power-limit" if i + 1 < args.len() => {
-                if let Ok(w) = args[i + 1].parse::<u32>() {
-                    manual_watt_limit = Some(w);
+                match parse_watt_limits(&args[i + 1]) {
+                    Ok(v) => manual_watt_limits = v,
+                    Err(e) => {
+                        eprintln!("\x1b[1;31m[ERROR]\x1b[0m {}", e);
+                        std::process::exit(1);
+                    }
                 }
                 i += 1;
             }
@@ -1458,7 +1919,7 @@ fn main() {
             }
             "--help" | "-h" => {
                 println!("Usage: powgrid-tru-gpu-miner [OPTIONS]");
-                println!("PowGrid TRU GPU Miner v1.3.4 - Algorithm: TRUHash");
+                println!("PowGrid TRU GPU Miner v1.3.5 - Algorithm: TRUHash");
                 println!("Options:");
                 println!("  --pool, -o <URL>          Target Pool URL (default: wss://tru.powgrid.xyz/stratum)");
                 println!("  --wallet, -u <ADDR>       TRU payout wallet address (required)");
@@ -1466,7 +1927,7 @@ fn main() {
                 println!("  --gpu, --devices <0,1..>  GPU device indexes (default: all detected NVIDIA / AMD GPUs)");
                 println!("  --preset <NAME>           Tuning preset: auto | extreme | max | balanced");
                 println!("  --batch-size <NUM>        Override nonce batch size (e.g. 33554432)");
-                println!("  --watt <NUM>              Cap GPU power consumption in Watts (e.g. 150)");
+                println!("  --watt <NUM[,NUM]>        Cap GPU power consumption in Watts (e.g. 150 or 180,150)");
                 println!("  --http                    Force HTTP REST long-polling instead of WSS");
                 println!("  --help, -h                Print this help message and exit");
                 std::process::exit(0);
@@ -1708,8 +2169,10 @@ fn main() {
 
     let mut gpu_telemetry_list = Vec::new();
     let mut gpu_shared_states = Vec::new();
+    let mut power_events: Vec<String> = Vec::new();
+    let mut phys_power_results: HashMap<String, (HwPowerResult, Arc<AtomicU64>)> = HashMap::new();
 
-    for &idx in &active_indexes {
+    for (slot_idx, &idx) in active_indexes.iter().enumerate() {
         let dev = &all_available_devices[idx];
         let batch_size: u32 = match manual_batch_size {
             Some(bs) => bs,
@@ -1721,25 +2184,91 @@ fn main() {
             },
         };
 
+        let requested_w = watt_for_slot(&manual_watt_limits, slot_idx);
+        let mut applied_power_cap: Option<(u32, PowerCapMode)> = None;
+        let mut soft_duty_bits = Arc::new(AtomicU64::new(1.0f64.to_bits()));
+
         let nvml = match dev.backend {
             DeviceBackend::Cuda { cuda_id } => {
-                let mon = NvmlMonitor::new(cuda_id as u32);
-                let mon = if mon.device.is_null() && cuda_id != 0 {
+                let mut pci_buf = [0 as std::ffi::c_char; 32];
+                let pci_opt = unsafe {
+                    if cuda_miner_get_pci_bus_id(cuda_id, pci_buf.as_mut_ptr(), 32) == 0 {
+                        let u8_slice = std::slice::from_raw_parts(pci_buf.as_ptr() as *const u8, pci_buf.len());
+                        let s = c_str_to_string(u8_slice);
+                        if s.is_empty() { None } else { Some(s) }
+                    } else {
+                        None
+                    }
+                };
+                let mon = NvmlMonitor::new_with_pci(cuda_id as u32, pci_opt.as_deref());
+                let mon = if mon.device.is_null() && cuda_id != 0 && active_indexes.len() == 1 {
                     NvmlMonitor::new(0)
                 } else {
                     mon
                 };
-                if let Some(w) = manual_watt_limit {
-                    mon.apply_power_limit(0, w);
+
+                if let Some(req_w) = requested_w {
+                    let phys_key = pci_opt.clone().unwrap_or_else(|| format!("cuda:{}", cuda_id));
+                    if let Some((prev_outcome, shared_duty)) = phys_power_results.get(&phys_key) {
+                        soft_duty_bits = Arc::clone(shared_duty);
+                        applied_power_cap = match prev_outcome {
+                            HwPowerResult::Applied { applied_w, .. } => {
+                                Some((*applied_w, PowerCapMode::Hardware))
+                            }
+                            HwPowerResult::Failed { target_w, can_soft_cap: true, .. } => {
+                                Some((*target_w, PowerCapMode::Software))
+                            }
+                            HwPowerResult::Failed { can_soft_cap: false, .. } => None,
+                        };
+                    } else {
+                        let outcome = mon.apply_power_limit(cuda_id as u32, req_w);
+                        match &outcome {
+                            HwPowerResult::Applied { applied_w, clamped_from, bounds } => {
+                                applied_power_cap = Some((*applied_w, PowerCapMode::Hardware));
+                                if let (Some(orig), Some((mn, mx))) = (clamped_from, bounds) {
+                                    power_events.push(format!(
+                                        "[{}] ⚡ GPU #{}: --watt {}W clamped to {}W (hw range {}..{}W)",
+                                        get_time_str(), idx, orig, applied_w, mn, mx
+                                    ));
+                                } else {
+                                    power_events.push(format!(
+                                        "[{}] ⚡ GPU #{}: Hardware power limit set to {}W",
+                                        get_time_str(), idx, applied_w
+                                    ));
+                                }
+                            }
+                            HwPowerResult::Failed { reason, target_w, bounds, can_soft_cap } => {
+                                if *can_soft_cap {
+                                    applied_power_cap = Some((*target_w, PowerCapMode::Software));
+                                    let bounds_note = bounds
+                                        .map(|(mn, mx)| format!(", hw range {}..{}W", mn, mx))
+                                        .unwrap_or_default();
+                                    power_events.push(format!(
+                                        "[{}] ⚠️ GPU #{}: Hardware TDP lock failed ({}{}); using software governor (~{}W)",
+                                        get_time_str(), idx, reason, bounds_note, target_w
+                                    ));
+                                } else {
+                                    power_events.push(format!(
+                                        "[{}] ⚠️ GPU #{}: --watt {}W skipped ({})",
+                                        get_time_str(), idx, req_w, reason
+                                    ));
+                                }
+                            }
+                        }
+                        phys_power_results.insert(phys_key, (outcome, Arc::clone(&soft_duty_bits)));
+                    }
                 }
                 mon
             }
-            DeviceBackend::OpenCl { .. } => NvmlMonitor {
-                device: std::ptr::null_mut(),
-                fn_temp: None,
-                fn_power: None,
-                fn_set_power: None,
-            },
+            DeviceBackend::OpenCl { .. } => {
+                if let Some(req_w) = requested_w {
+                    power_events.push(format!(
+                        "[{}] ⚠️ GPU #{}: --watt {}W skipped (OpenCL NVML power control unavailable)",
+                        get_time_str(), idx, req_w
+                    ));
+                }
+                NvmlMonitor::empty()
+            }
         };
 
         let hashes_counter = Arc::new(AtomicU64::new(0));
@@ -1754,9 +2283,11 @@ fn main() {
             current_mhs: 0.0,
             total_hashes: 0,
             last_tick_hashes: 0,
+            applied_power_cap,
+            soft_duty_bits: Arc::clone(&soft_duty_bits),
         });
 
-        gpu_shared_states.push((idx, dev.backend.clone(), batch_size, hashes_counter));
+        gpu_shared_states.push((idx, dev.backend.clone(), batch_size, hashes_counter, soft_duty_bits));
     }
 
     let mut clean_pool_url = raw_pool_url.trim().to_string();
@@ -1798,6 +2329,7 @@ fn main() {
     })
     .ok();
 
+    let ws_connected = Arc::new(AtomicBool::new(false));
     let mut dashboard = Dashboard::new(
         gpu_telemetry_list,
         preset,
@@ -1807,17 +2339,17 @@ fn main() {
         true,
         is_hiveos,
     );
-
-    if let Some(w) = manual_watt_limit {
-        dashboard.set_power_cap(w);
-    }
+    dashboard.ws_connected = Arc::clone(&ws_connected);
 
     dashboard.add_event(format!(
-        "[{}] 🚀 Initialized PowGrid TRU GPU Miner v1.3.4 ({} GPU{} active)",
+        "[{}] 🚀 Initialized PowGrid TRU GPU Miner v1.3.5 ({} GPU{} active)",
         get_time_str(),
         dashboard.gpus.len(),
         if dashboard.gpus.len() > 1 { "s" } else { "" }
     ));
+    for ev in power_events {
+        dashboard.add_event(ev);
+    }
 
     let job_slot = Arc::new(RwLock::new(None::<ActiveJob>));
     let (share_tx, share_rx) = tokio::sync::mpsc::unbounded_channel::<ShareSubmission>();
@@ -1827,291 +2359,47 @@ fn main() {
     let net_wallet = wallet_addr.clone();
     let net_worker = worker_name.clone();
     let net_url = active_pool_url.clone();
+    let net_ws_connected = Arc::clone(&ws_connected);
 
     if is_wss {
         thread::spawn(move || {
-            run_wss_client(net_url, net_wallet, net_worker, net_job_slot, share_rx, feedback_tx);
+            run_wss_client(net_url, net_wallet, net_worker, net_job_slot, share_rx, feedback_tx, net_ws_connected);
         });
     } else {
         thread::spawn(move || {
-            run_http_client(net_url, net_wallet, net_worker, net_job_slot, share_rx, feedback_tx);
+            run_http_client(net_url, net_wallet, net_worker, net_job_slot, share_rx, feedback_tx, net_ws_connected);
         });
     }
 
     let total_active_gpus = gpu_shared_states.len().max(1) as u32;
-    let global_submitted_shares = Arc::new(Mutex::new(HashSet::<(u32, u32)>::new()));
+    let global_submitted_shares = Arc::new(Mutex::new(HashSet::<(u32, [u8; 68], u32, u32)>::new()));
     let mut worker_handles = Vec::new();
 
-    for (gpu_rank, (dev_idx, backend, batch_size, hashes_counter)) in gpu_shared_states.iter().enumerate() {
-        let gpu_rank = gpu_rank as u32;
-        let dev_idx = *dev_idx;
-        let backend = backend.clone();
-        let batch_size = *batch_size;
-        let thread_job_slot = Arc::clone(&job_slot);
-        let thread_hashes_counter = Arc::clone(hashes_counter);
-        let thread_share_tx = share_tx.clone();
-        let thread_global_dedup = Arc::clone(&global_submitted_shares);
-
-        // Disjoint noncespace partitioning: each GPU gets 2^32 / N nonces
-        let gpu_slice_size: u64 = 0x1_0000_0000u64 / (total_active_gpus as u64);
-        let gpu_nonce_start: u32 = (gpu_rank as u64 * gpu_slice_size) as u32;
-        let gpu_nonce_end: u32 = if gpu_rank == total_active_gpus - 1 {
-            0xFFFF_FFFFu32
-        } else {
-            ((gpu_rank as u64 + 1) * gpu_slice_size - 1) as u32
+    for (gpu_rank, (dev_idx, backend, batch_size, hashes_counter, soft_duty_bits)) in gpu_shared_states.iter().enumerate() {
+        let cfg = GpuWorkerConfig {
+            dev_idx: *dev_idx,
+            backend: backend.clone(),
+            batch_size: *batch_size,
+            hashes_counter: Arc::clone(hashes_counter),
+            gpu_rank: gpu_rank as u32,
+            total_active_gpus,
+            job_slot: Arc::clone(&job_slot),
+            share_tx: share_tx.clone(),
+            global_dedup: Arc::clone(&global_submitted_shares),
+            soft_duty_bits: Arc::clone(soft_duty_bits),
         };
-
-        match backend {
-            DeviceBackend::Cuda { cuda_id } => {
-                let handle = thread::Builder::new()
-                    .name(format!("cuda-{}", cuda_id))
-                    .spawn(move || {
-                        let init_code = unsafe { cuda_miner_init(cuda_id) };
-                        if init_code != 0 {
-                            eprintln!("Failed to initialize CUDA miner on device {} (code {})", cuda_id, init_code);
-                            return;
-                        }
-
-                        let mut local_job_id = String::new();
-                        let mut local_height = 0u32;
-                        let mut local_bits_hex = "1d00ffff".to_string();
-                        let mut local_h80 = [0u8; 80];
-                        let mut local_job_base_ntime = 0u32;
-                        let mut local_midstate = [0u32; 8];
-                        let mut local_target = [0xffu8; 32];
-                        let mut local_diff = 0.0f64;
-                        let mut local_job_received_at = Instant::now();
-                        let slice_range = (gpu_nonce_end - gpu_nonce_start).max(1);
-                        let mut local_nonce_cursor = gpu_nonce_start.wrapping_add(rand_u32() % slice_range);
-
-                        while RUNNING.load(Ordering::Relaxed) {
-                            {
-                                if let Ok(lock) = thread_job_slot.read() {
-                                    if let Some(ref j) = *lock {
-                                        let job_changed = j.job_id != local_job_id;
-                                        let diff_changed = (j.diff - local_diff).abs() > 0.0001;
-
-                                        if job_changed || diff_changed {
-                                            if job_changed {
-                                                local_job_id = j.job_id.clone();
-                                                local_height = j.height;
-                                                local_bits_hex = j.bits_hex.clone();
-                                                local_h80 = j.header80;
-                                                local_midstate = j.midstate;
-                                                local_job_base_ntime = u32::from_le_bytes([j.header80[68], j.header80[69], j.header80[70], j.header80[71]]);
-                                                local_job_received_at = Instant::now();
-                                                local_nonce_cursor = gpu_nonce_start.wrapping_add(rand_u32() % slice_range);
-                                            }
-                                            local_target = j.target_le;
-                                            local_diff = j.diff;
-                                        }
-                                    }
-                                }
-                            }
-
-                            if local_job_id.is_empty() {
-                                thread::sleep(Duration::from_millis(30));
-                                continue;
-                            }
-
-                            let elapsed_sec = local_job_received_at.elapsed().as_secs() as u32;
-                            let effective_ntime = local_job_base_ntime.saturating_add(elapsed_sec.min(600));
-                            let active_cur_ntime = u32::from_le_bytes([local_h80[68], local_h80[69], local_h80[70], local_h80[71]]);
-                            if effective_ntime != active_cur_ntime {
-                                local_h80[68..72].copy_from_slice(&effective_ntime.to_le_bytes());
-                            }
-
-                            let start_nonce = local_nonce_cursor;
-                            if (local_nonce_cursor as u64) + (batch_size as u64) >= (gpu_nonce_end as u64) {
-                                local_nonce_cursor = gpu_nonce_start;
-                            } else {
-                                local_nonce_cursor += batch_size;
-                            }
-
-                            let mut res = CudaMiningResult {
-                                found: 0,
-                                nonce: 0,
-                                hash: [0; 32],
-                            };
-
-                            unsafe {
-                                cuda_miner_search_device(
-                                    cuda_id,
-                                    local_midstate.as_ptr(),
-                                    local_h80.as_ptr(),
-                                    local_target.as_ptr(),
-                                    start_nonce,
-                                    batch_size,
-                                    &mut res,
-                                );
-                            }
-
-                            thread_hashes_counter.fetch_add(batch_size as u64, Ordering::Relaxed);
-
-                            if res.found != 0 {
-                                let current_ntime = u32::from_le_bytes([local_h80[68], local_h80[69], local_h80[70], local_h80[71]]);
-                                let is_new_share = {
-                                    if let Ok(mut dedup) = thread_global_dedup.lock() {
-                                        dedup.insert((current_ntime, res.nonce))
-                                    } else {
-                                        true
-                                    }
-                                };
-
-                                if is_new_share {
-                                    let mut check_h80 = local_h80;
-                                    check_h80[76..80].copy_from_slice(&res.nonce.to_le_bytes());
-                                    let verified_hash = compute_tru_hash(&check_h80);
-
-                                    if compare256_le(&verified_hash, &local_target) {
-                                        let bits = u32::from_str_radix(&local_bits_hex, 16)
-                                            .unwrap_or_else(|_| u32::from_le_bytes([local_h80[72], local_h80[73], local_h80[74], local_h80[75]]));
-                                        let block_target = bits_to_target_le(bits);
-                                        let is_block = compare256_le(&verified_hash, &block_target);
-
-                                        let _ = thread_share_tx.send(ShareSubmission {
-                                            job_id: local_job_id.clone(),
-                                            nonce: res.nonce,
-                                            ntime: current_ntime,
-                                            hashrate: 0.0,
-                                            is_block,
-                                            height: local_height,
-                                        });
-                                    }
-                                }
-                            }
-                        }
-
-                        unsafe { cuda_miner_cleanup_device(cuda_id) };
-                    });
-
-                if let Ok(h) = handle {
-                    worker_handles.push(h);
-                }
-            }
-            DeviceBackend::OpenCl { ocl_info } => {
-                let handle = thread::Builder::new()
-                    .name(format!("opencl-{}", dev_idx))
-                    .spawn(move || {
-                        let mut ocl_worker = match opencl_backend::OpenClWorker::new(&ocl_info) {
-                            Ok(w) => w,
-                            Err(e) => {
-                                eprintln!("Failed to initialize OpenCL worker on device '{}': {}", ocl_info.device_name, e);
-                                return;
-                            }
-                        };
-
-                        let mut local_job_id = String::new();
-                        let mut local_height = 0u32;
-                        let mut local_bits_hex = "1d00ffff".to_string();
-                        let mut local_h80 = [0u8; 80];
-                        let mut local_job_base_ntime = 0u32;
-                        let mut local_midstate = [0u32; 8];
-                        let mut local_target = [0xffu8; 32];
-                        let mut local_diff = 0.0f64;
-                        let mut local_job_received_at = Instant::now();
-                        let slice_range = (gpu_nonce_end - gpu_nonce_start).max(1);
-                        let mut local_nonce_cursor = gpu_nonce_start.wrapping_add(rand_u32() % slice_range);
-
-                        while RUNNING.load(Ordering::Relaxed) {
-                            {
-                                if let Ok(lock) = thread_job_slot.read() {
-                                    if let Some(ref j) = *lock {
-                                        let job_changed = j.job_id != local_job_id;
-                                        let diff_changed = (j.diff - local_diff).abs() > 0.0001;
-
-                                        if job_changed || diff_changed {
-                                            if job_changed {
-                                                local_job_id = j.job_id.clone();
-                                                local_height = j.height;
-                                                local_bits_hex = j.bits_hex.clone();
-                                                local_h80 = j.header80;
-                                                local_midstate = j.midstate;
-                                                local_job_base_ntime = u32::from_le_bytes([j.header80[68], j.header80[69], j.header80[70], j.header80[71]]);
-                                                local_job_received_at = Instant::now();
-                                                local_nonce_cursor = gpu_nonce_start.wrapping_add(rand_u32() % slice_range);
-                                            }
-                                            local_target = j.target_le;
-                                            local_diff = j.diff;
-                                        }
-                                    }
-                                }
-                            }
-
-                            if local_job_id.is_empty() {
-                                thread::sleep(Duration::from_millis(30));
-                                continue;
-                            }
-
-                            let elapsed_sec = local_job_received_at.elapsed().as_secs() as u32;
-                            let effective_ntime = local_job_base_ntime.saturating_add(elapsed_sec.min(600));
-                            let active_cur_ntime = u32::from_le_bytes([local_h80[68], local_h80[69], local_h80[70], local_h80[71]]);
-                            if effective_ntime != active_cur_ntime {
-                                local_h80[68..72].copy_from_slice(&effective_ntime.to_le_bytes());
-                            }
-
-                            let start_nonce = local_nonce_cursor;
-                            if (local_nonce_cursor as u64) + (batch_size as u64) >= (gpu_nonce_end as u64) {
-                                local_nonce_cursor = gpu_nonce_start;
-                            } else {
-                                local_nonce_cursor += batch_size;
-                            }
-
-                            let search_res = ocl_worker.search(
-                                &local_midstate,
-                                &local_h80,
-                                &local_target,
-                                start_nonce,
-                                batch_size,
-                            );
-
-                            thread_hashes_counter.fetch_add(batch_size as u64, Ordering::Relaxed);
-
-                            if let Ok(Some((nonce, _hash))) = search_res {
-                                let current_ntime = u32::from_le_bytes([local_h80[68], local_h80[69], local_h80[70], local_h80[71]]);
-                                let is_new_share = {
-                                    if let Ok(mut dedup) = thread_global_dedup.lock() {
-                                        dedup.insert((current_ntime, nonce))
-                                    } else {
-                                        true
-                                    }
-                                };
-
-                                if is_new_share {
-                                    let mut check_h80 = local_h80;
-                                    check_h80[76..80].copy_from_slice(&nonce.to_le_bytes());
-                                    let verified_hash = compute_tru_hash(&check_h80);
-
-                                    if compare256_le(&verified_hash, &local_target) {
-                                        let bits = u32::from_str_radix(&local_bits_hex, 16)
-                                            .unwrap_or_else(|_| u32::from_le_bytes([local_h80[72], local_h80[73], local_h80[74], local_h80[75]]));
-                                        let block_target = bits_to_target_le(bits);
-                                        let is_block = compare256_le(&verified_hash, &block_target);
-
-                                        let _ = thread_share_tx.send(ShareSubmission {
-                                            job_id: local_job_id.clone(),
-                                            nonce,
-                                            ntime: current_ntime,
-                                            hashrate: 0.0,
-                                            is_block,
-                                            height: local_height,
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    });
-
-                if let Ok(h) = handle {
-                    worker_handles.push(h);
-                }
-            }
+        let thread_name = match cfg.backend {
+            DeviceBackend::Cuda { cuda_id } => format!("cuda-{}", cuda_id),
+            DeviceBackend::OpenCl { .. } => format!("opencl-{}", cfg.dev_idx),
+        };
+        if let Ok(h) = thread::Builder::new().name(thread_name).spawn(move || run_gpu_worker_loop(cfg)) {
+            worker_handles.push(h);
         }
     }
 
     let mut blocks_found = 0u32;
     let mut last_stat_tick = Instant::now();
-    let mut last_job_id_seen = String::new();
+    let mut last_height_seen = 0u32;
     let mut current_height = 0u32;
     let mut current_bits_hex = "1d00ffff".to_string();
 
@@ -2154,21 +2442,22 @@ fn main() {
 
         if let Ok(lock) = job_slot.read() {
             if let Some(ref j) = *lock {
-                if j.job_id != last_job_id_seen {
-                    last_job_id_seen = j.job_id.clone();
-                    current_height = j.height;
-                    current_bits_hex = j.bits_hex.clone();
+                if j.height != last_height_seen {
+                    last_height_seen = j.height;
                     if let Ok(mut dedup) = global_submitted_shares.lock() {
-                        dedup.clear();
+                        dedup.retain(|(h, _, _, _)| *h >= last_height_seen.saturating_sub(1));
                     }
                 }
+                current_height = j.height;
+                current_bits_hex = j.bits_hex.clone();
                 dashboard.worker_diff = j.diff;
             }
         }
 
         let dt = last_stat_tick.elapsed().as_secs_f64();
         if dt >= 0.5 {
-            for (idx, (_, _, _, hashes_counter)) in gpu_shared_states.iter().enumerate() {
+            let mut governed_ptrs = HashSet::<usize>::new();
+            for (idx, (_, _, _, hashes_counter, _)) in gpu_shared_states.iter().enumerate() {
                 if let Some(gpu) = dashboard.gpus.get_mut(idx) {
                     let cur_h = hashes_counter.load(Ordering::Relaxed);
                     let diff_h = cur_h.saturating_sub(gpu.last_tick_hashes);
@@ -2182,6 +2471,17 @@ fn main() {
                     }
                     gpu.last_tick_hashes = cur_h;
                     gpu.total_hashes = cur_h;
+
+                    if let Some((target_w, PowerCapMode::Software)) = gpu.applied_power_cap {
+                        let duty_ptr = Arc::as_ptr(&gpu.soft_duty_bits) as usize;
+                        if governed_ptrs.insert(duty_ptr) {
+                            if let Some(measured_w) = gpu.nvml.sample(gpu.current_mhs).power_w {
+                                let cur_duty = f64::from_bits(gpu.soft_duty_bits.load(Ordering::Relaxed));
+                                let next_duty = adjust_soft_duty(cur_duty, measured_w, target_w);
+                                gpu.soft_duty_bits.store(next_duty.to_bits(), Ordering::Relaxed);
+                            }
+                        }
+                    }
                 }
             }
             last_stat_tick = Instant::now();
@@ -2191,18 +2491,21 @@ fn main() {
 
             let hs_list: Vec<u64> = dashboard.gpus.iter().map(|g| (g.current_mhs * 1_000_000.0) as u64).collect();
             let hs_json = serde_json::to_string(&hs_list).unwrap_or_else(|_| "[]".to_string());
-
-            let _ = std::fs::write(
-                "/tmp/powgrid_tru_miner_stats.json",
-                format!(
-                    r#"{{"uptime":{},"hashrate_avg":{},"hs":{},"accepted":{},"rejected":{}}}"#,
-                    dashboard.start_time.elapsed().as_secs(),
-                    (total_mhs * 1_000_000.0) as u64,
-                    hs_json,
-                    dashboard.accepted_shares,
-                    dashboard.rejected_shares
-                ),
+            let stats_payload = format!(
+                r#"{{"uptime":{},"hashrate_avg":{},"hs":{},"accepted":{},"rejected":{}}}"#,
+                dashboard.start_time.elapsed().as_secs(),
+                (total_mhs * 1_000_000.0) as u64,
+                hs_json,
+                dashboard.accepted_shares,
+                dashboard.rejected_shares
             );
+            let tmp_stats = "/tmp/powgrid_tru_miner_stats.json.tmp";
+            let final_stats = "/tmp/powgrid_tru_miner_stats.json";
+            if std::fs::write(tmp_stats, &stats_payload).is_ok() {
+                if std::fs::rename(tmp_stats, final_stats).is_err() {
+                    let _ = std::fs::write(final_stats, &stats_payload);
+                }
+            }
         }
 
         thread::sleep(Duration::from_millis(50));
@@ -2218,6 +2521,286 @@ fn main() {
         std::io::stdout().flush().ok();
     }
     println!("PowGrid TRU GPU miner stopped cleanly.");
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GpuWorkProgress {
+    extranonce2_counter: u64,
+    next_nonce: u32,
+}
+
+fn compute_nonce_slice(gpu_rank: u32, total_gpus: u32) -> (u32, u32) {
+    let total = total_gpus.max(1) as u64;
+    let rank = (gpu_rank as u64).min(total - 1);
+    let slice_size: u64 = 0x1_0000_0000u64 / total;
+    let start = (rank * slice_size) as u32;
+    let end = if rank == total - 1 {
+        0xFFFF_FFFFu32
+    } else {
+        ((rank + 1) * slice_size - 1) as u32
+    };
+    (start, end)
+}
+
+fn next_gpu_batch(
+    progress: &mut GpuWorkProgress,
+    nonce_start: u32,
+    nonce_end: u32,
+    batch_size: u32,
+    supports_extranonce2: bool,
+) -> Option<(u64, u32, u32)> {
+    if nonce_end < nonce_start || batch_size == 0 {
+        return None;
+    }
+    if !supports_extranonce2 && progress.extranonce2_counter > 0 {
+        return None;
+    }
+    if progress.next_nonce < nonce_start || progress.next_nonce > nonce_end {
+        progress.next_nonce = nonce_start;
+    }
+
+    let counter_to_scan = progress.extranonce2_counter;
+    let start_nonce = progress.next_nonce;
+    let remaining: u64 = (nonce_end as u64) - (start_nonce as u64) + 1;
+    let actual_batch: u32 = (batch_size as u64).min(remaining) as u32;
+
+    if (actual_batch as u64) >= remaining {
+        progress.next_nonce = nonce_start;
+        progress.extranonce2_counter = progress.extranonce2_counter.saturating_add(1);
+    } else {
+        progress.next_nonce = start_nonce + actual_batch;
+    }
+
+    Some((counter_to_scan, start_nonce, actual_batch))
+}
+
+struct GpuWorkerConfig {
+    dev_idx: usize,
+    backend: DeviceBackend,
+    batch_size: u32,
+    hashes_counter: Arc<AtomicU64>,
+    gpu_rank: u32,
+    total_active_gpus: u32,
+    job_slot: Arc<RwLock<Option<ActiveJob>>>,
+    share_tx: tokio::sync::mpsc::UnboundedSender<ShareSubmission>,
+    global_dedup: Arc<Mutex<HashSet<(u32, [u8; 68], u32, u32)>>>,
+    soft_duty_bits: Arc<AtomicU64>,
+}
+
+enum ActiveGpuEngine {
+    Cuda(i32),
+    OpenCl(opencl_backend::OpenClWorker),
+}
+
+fn run_gpu_worker_loop(cfg: GpuWorkerConfig) {
+    let mut engine = match cfg.backend {
+        DeviceBackend::Cuda { cuda_id } => {
+            let init_code = unsafe { cuda_miner_init(cuda_id) };
+            if init_code != 0 {
+                eprintln!("Failed to initialize CUDA miner on device {} (code {})", cuda_id, init_code);
+                return;
+            }
+            ActiveGpuEngine::Cuda(cuda_id)
+        }
+        DeviceBackend::OpenCl { ocl_info } => {
+            match opencl_backend::OpenClWorker::new(&ocl_info) {
+                Ok(w) => ActiveGpuEngine::OpenCl(w),
+                Err(e) => {
+                    eprintln!("Failed to initialize OpenCL worker on device {} '{}': {}", cfg.dev_idx, ocl_info.device_name, e);
+                    return;
+                }
+            }
+        }
+    };
+
+    let (gpu_nonce_start, gpu_nonce_end) = compute_nonce_slice(cfg.gpu_rank, cfg.total_active_gpus);
+
+    let mut has_job = false;
+    let mut local_job_id = String::new();
+    let mut local_height = 0u32;
+    let mut local_template_prefix68 = [0u8; 68];
+    let mut local_bits_hex = "1d00ffff".to_string();
+    let mut local_h80 = [0u8; 80];
+    let mut local_job_base_ntime = 0u32;
+    let mut local_midstate = [0u32; 8];
+    let mut local_target = [0xffu8; 32];
+    let mut local_diff = 0.0f64;
+    let mut local_job_received_at = Instant::now();
+    let mut local_coinb1: Vec<u8> = Vec::new();
+    let mut local_coinb2: Vec<u8> = Vec::new();
+    let mut local_merkle_branch: Vec<[u8; 32]> = Vec::new();
+    let mut local_supports_en2 = false;
+    let mut local_active_counter: Option<u64> = None;
+    let mut local_active_en2 = String::new();
+    let mut progress_map: HashMap<(u32, [u8; 68]), GpuWorkProgress> = HashMap::new();
+
+    while RUNNING.load(Ordering::Relaxed) {
+        if let Ok(lock) = cfg.job_slot.read() {
+            if let Some(ref j) = *lock {
+                let mut prefix68 = [0u8; 68];
+                prefix68.copy_from_slice(&j.header80[0..68]);
+                let base_ntime = u32::from_le_bytes([j.header80[68], j.header80[69], j.header80[70], j.header80[71]]);
+                let template_changed = !has_job
+                    || j.height != local_height
+                    || prefix68 != local_template_prefix68
+                    || j.header80[72..76] != local_h80[72..76]
+                    || j.coinb1 != local_coinb1
+                    || j.coinb2 != local_coinb2
+                    || j.merkle_branch != local_merkle_branch;
+                let diff_changed = (j.diff - local_diff).abs() > 1e-6;
+
+                if template_changed || j.job_id != local_job_id || diff_changed {
+                    local_job_id = j.job_id.clone();
+                    local_bits_hex = j.bits_hex.clone();
+                    local_target = j.target_le;
+                    local_diff = j.diff;
+                    local_job_base_ntime = base_ntime;
+                    local_job_received_at = Instant::now();
+
+                    if template_changed {
+                        has_job = true;
+                        local_height = j.height;
+                        local_template_prefix68 = prefix68;
+                        local_h80 = j.header80;
+                        local_midstate = j.midstate;
+                        local_coinb1 = j.coinb1.clone();
+                        local_coinb2 = j.coinb2.clone();
+                        local_merkle_branch = j.merkle_branch.clone();
+                        local_supports_en2 = !local_coinb1.is_empty() && !local_coinb2.is_empty();
+                        local_active_counter = None;
+                        local_active_en2.clear();
+
+                        progress_map.retain(|(h, _), _| *h >= local_height.saturating_sub(1));
+                        progress_map
+                            .entry((local_height, prefix68))
+                            .or_insert(GpuWorkProgress {
+                                extranonce2_counter: 0,
+                                next_nonce: gpu_nonce_start,
+                            });
+                    }
+                }
+            }
+        }
+
+        if !has_job || local_job_id.is_empty() {
+            thread::sleep(Duration::from_millis(30));
+            continue;
+        }
+
+        let batch_opt = progress_map
+            .get_mut(&(local_height, local_template_prefix68))
+            .and_then(|p| next_gpu_batch(p, gpu_nonce_start, gpu_nonce_end, cfg.batch_size, local_supports_en2));
+
+        let (counter_to_scan, start_nonce, actual_batch) = match batch_opt {
+            Some(v) => v,
+            None => {
+                thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+        };
+
+        if local_supports_en2 {
+            if local_active_counter != Some(counter_to_scan) {
+                let en2_str = format_extranonce2(cfg.gpu_rank, counter_to_scan);
+                let merkle_le = evaluate_extranonce2_merkle_le(
+                    &local_coinb1,
+                    &local_coinb2,
+                    &local_merkle_branch,
+                    &en2_str,
+                );
+                local_h80[36..68].copy_from_slice(&merkle_le);
+                local_midstate = compute_midstate(&local_h80[0..64]);
+                local_active_en2 = en2_str;
+                local_active_counter = Some(counter_to_scan);
+            }
+        } else if local_active_counter != Some(counter_to_scan) {
+            local_active_en2.clear();
+            local_active_counter = Some(counter_to_scan);
+        }
+
+        // Keep nTime strictly aligned with real wall clock (capped at baseTime + 60s)
+        let elapsed_sec = local_job_received_at.elapsed().as_secs().min(60) as u32;
+        let ntime_to_scan = local_job_base_ntime.saturating_add(elapsed_sec);
+        local_h80[68..72].copy_from_slice(&ntime_to_scan.to_le_bytes());
+
+        let batch_started = Instant::now();
+        let found_nonce_opt = match &mut engine {
+            ActiveGpuEngine::Cuda(cuda_id) => {
+                let mut res = CudaMiningResult {
+                    found: 0,
+                    nonce: 0,
+                    hash: [0; 32],
+                };
+                unsafe {
+                    cuda_miner_search_device(
+                        *cuda_id,
+                        local_midstate.as_ptr(),
+                        local_h80.as_ptr(),
+                        local_target.as_ptr(),
+                        start_nonce,
+                        actual_batch,
+                        &mut res,
+                    );
+                }
+                if res.found != 0 { Some(res.nonce) } else { None }
+            }
+            ActiveGpuEngine::OpenCl(ocl_worker) => {
+                ocl_worker
+                    .search(&local_midstate, &local_h80, &local_target, start_nonce, actual_batch)
+                    .ok()
+                    .flatten()
+                    .map(|(nonce, _)| nonce)
+            }
+        };
+
+        cfg.hashes_counter.fetch_add(actual_batch as u64, Ordering::Relaxed);
+
+        let duty = f64::from_bits(cfg.soft_duty_bits.load(Ordering::Relaxed));
+        let sleep_dur = soft_sleep_duration(batch_started.elapsed(), duty);
+        if !sleep_dur.is_zero() {
+            thread::sleep(sleep_dur);
+        }
+
+        if let Some(found_nonce) = found_nonce_opt {
+            let mut effective_h68 = [0u8; 68];
+            effective_h68.copy_from_slice(&local_h80[0..68]);
+            let is_new_share = if let Ok(mut dedup) = cfg.global_dedup.lock() {
+                if dedup.len() > 10_000 {
+                    dedup.retain(|(h, _, _, _)| *h >= local_height.saturating_sub(1));
+                }
+                dedup.insert((local_height, effective_h68, ntime_to_scan, found_nonce))
+            } else {
+                true
+            };
+
+            if is_new_share {
+                let mut check_h80 = local_h80;
+                check_h80[76..80].copy_from_slice(&found_nonce.to_le_bytes());
+                let verified_hash = compute_tru_hash(&check_h80);
+
+                if compare256_le(&verified_hash, &local_target) {
+                    let bits = u32::from_str_radix(&local_bits_hex, 16)
+                        .unwrap_or_else(|_| u32::from_le_bytes([local_h80[72], local_h80[73], local_h80[74], local_h80[75]]));
+                    let block_target = bits_to_target_le(bits);
+                    let is_block = compare256_le(&verified_hash, &block_target);
+
+                    let _ = cfg.share_tx.send(ShareSubmission {
+                        job_id: local_job_id.clone(),
+                        nonce: found_nonce,
+                        ntime: ntime_to_scan,
+                        extranonce2: local_active_en2.clone(),
+                        hashrate: 0.0,
+                        is_block,
+                        height: local_height,
+                    });
+                }
+            }
+        }
+    }
+
+    if let ActiveGpuEngine::Cuda(cuda_id) = engine {
+        unsafe { cuda_miner_cleanup_device(cuda_id) };
+    }
 }
 
 #[cfg(test)]
@@ -2267,6 +2850,125 @@ mod tests {
     }
 
     #[test]
+    fn test_compute_nonce_slice_partitions_full_u32_space() {
+        for n in 1u32..=8 {
+            let mut covered: u64 = 0;
+            let mut expected_start = 0u32;
+            for r in 0..n {
+                let (s, e) = compute_nonce_slice(r, n);
+                assert_eq!(s, expected_start);
+                assert!(e >= s);
+                covered += (e as u64) - (s as u64) + 1;
+                expected_start = e.wrapping_add(1);
+            }
+            assert_eq!(covered, 0x1_0000_0000u64, "N={} must cover full 2^32 space", n);
+        }
+    }
+
+    #[test]
+    fn test_next_gpu_batch_rolls_extranonce2_and_respects_legacy_mode() {
+        let (s, e) = compute_nonce_slice(1, 2);
+        assert_eq!(s, 0x8000_0000);
+        assert_eq!(e, 0xFFFF_FFFF);
+
+        let batch = 0x4000_0000u32; // half of GPU 1's slice
+        let mut p = GpuWorkProgress {
+            extranonce2_counter: 0,
+            next_nonce: s,
+        };
+
+        let b1 = next_gpu_batch(&mut p, s, e, batch, true).unwrap();
+        assert_eq!(b1, (0, 0x8000_0000, batch));
+        assert_eq!(p.extranonce2_counter, 0);
+
+        let b2 = next_gpu_batch(&mut p, s, e, batch, true).unwrap();
+        assert_eq!(b2, (0, 0xC000_0000, batch));
+        // Exhausting slice increments extranonce2_counter and wraps cursor to slice start
+        assert_eq!(p.extranonce2_counter, 1);
+        assert_eq!(p.next_nonce, 0x8000_0000);
+
+        let b3 = next_gpu_batch(&mut p, s, e, batch, true).unwrap();
+        assert_eq!(b3, (1, 0x8000_0000, batch));
+
+        // Legacy fallback without extranonce2 stops cleanly instead of rolling nTime
+        let (s3, e3) = compute_nonce_slice(0, 3);
+        let mut p3 = GpuWorkProgress {
+            extranonce2_counter: 0,
+            next_nonce: e3 - 9,
+        };
+        let b_tail = next_gpu_batch(&mut p3, s3, e3, 64, false).unwrap();
+        assert_eq!(b_tail, (0, e3 - 9, 10));
+        assert_eq!(p3.extranonce2_counter, 1);
+        assert_eq!(p3.next_nonce, s3);
+        assert_eq!(next_gpu_batch(&mut p3, s3, e3, 64, false), None);
+
+        // Verify per-GPU disjoint extranonce2 formatting and Merkle root responsiveness
+        let en2_g0 = format_extranonce2(0, 0);
+        let en2_g1 = format_extranonce2(1, 0);
+        let en2_g1_next = format_extranonce2(1, 1);
+        assert_eq!(en2_g0, "0000000000000000");
+        assert_eq!(en2_g1, "0001000000000000");
+        assert_eq!(en2_g1_next, "0001000000000001");
+
+        let coinb1 = b"coinbase_prefix:";
+        let coinb2 = b":coinbase_suffix";
+        let branch = [[0x33u8; 32]];
+        let m0 = evaluate_extranonce2_merkle_le(coinb1, coinb2, &branch, &en2_g0);
+        let m1 = evaluate_extranonce2_merkle_le(coinb1, coinb2, &branch, &en2_g1);
+        let m1_next = evaluate_extranonce2_merkle_le(coinb1, coinb2, &branch, &en2_g1_next);
+        assert_ne!(m0, m1);
+        assert_ne!(m1, m1_next);
+    }
+
+    #[test]
+    fn test_watt_limit_parsing_and_slot_mapping() {
+        let single = parse_watt_limits("150W").unwrap();
+        assert_eq!(single, vec![150]);
+        assert_eq!(watt_for_slot(&single, 0), Some(150));
+        assert_eq!(watt_for_slot(&single, 5), Some(150));
+
+        let multi = parse_watt_limits("180, 145w").unwrap();
+        assert_eq!(multi, vec![180, 145]);
+        assert_eq!(watt_for_slot(&multi, 0), Some(180));
+        assert_eq!(watt_for_slot(&multi, 1), Some(145));
+        assert_eq!(watt_for_slot(&multi, 2), Some(145));
+
+        assert!(parse_watt_limits("0").is_err());
+        assert!(parse_watt_limits("abc").is_err());
+        assert!(parse_watt_limits("").is_err());
+    }
+
+    #[test]
+    fn test_power_bounds_and_nvsmi_error_detection() {
+        assert_eq!(clamp_watts_to_bounds(80, Some((100, 450))), (100, Some(80)));
+        assert_eq!(clamp_watts_to_bounds(500, Some((100, 450))), (450, Some(500)));
+        assert_eq!(clamp_watts_to_bounds(220, Some((100, 450))), (220, None));
+
+        // Real nvidia-smi output exits 0 on unsupported laptops yet prints error prose
+        assert!(nvidia_smi_output_indicates_error(
+            "Changing power management limit is not supported in current scope for GPU: 00000000:01:00.0.\nAll done.",
+            ""
+        ));
+        assert!(!nvidia_smi_output_indicates_error(
+            "Power limit for GPU 00000000:03:00.0 was set to 220.00 W from 370.00 W.\nAll done.",
+            ""
+        ));
+    }
+
+    #[test]
+    fn test_soft_power_governor_duty_and_sleep() {
+        assert_eq!(adjust_soft_duty(1.0, 56.0, 55), 1.0); // within 5% deadband
+        let lower = adjust_soft_duty(1.0, 110.0, 55);
+        assert!(lower < 0.85 && lower >= 0.08);
+        let higher = adjust_soft_duty(0.5, 25.0, 55);
+        assert!(higher > 0.5 && higher <= 1.0);
+
+        assert_eq!(soft_sleep_duration(Duration::from_millis(20), 1.0), Duration::ZERO);
+        let d = soft_sleep_duration(Duration::from_millis(20), 0.5);
+        assert!((d.as_secs_f64() - 0.02).abs() < 0.002);
+    }
+
+    #[test]
     fn test_full_box_symmetry() {
         let border_top = format!("╭{}╮", "─".repeat(76));
         let border_div = format!("├{}┤", "─".repeat(76));
@@ -2277,8 +2979,9 @@ mod tests {
         assert_eq!(visible_len(&border_bot), 78);
 
         let lines = vec![
-            box_row("\x1b[1;36m► POWGRID TRU ($TRU) HIGH-PERFORMANCE TRUHASH GPU MINER v1.3.4\x1b[0m", 74),
+            box_row("\x1b[1;36m► POWGRID TRU ($TRU) HIGH-PERFORMANCE TRUHASH GPU MINER v1.3.5\x1b[0m", 74),
             two_col_row("\x1b[90mPool:\x1b[0m \x1b[1;37mwss://tru.powgrid.xyz/stratum\x1b[0m", 39, "\x1b[90mStatus:\x1b[0m \x1b[1;32m● ONLINE (Connected)\x1b[0m", 74),
+            two_col_row("\x1b[90mPool:\x1b[0m \x1b[1;37mwss://tru.powgrid.xyz/stratum\x1b[0m", 39, "\x1b[90mStatus:\x1b[0m \x1b[1;33m● CONNECTING...\x1b[0m", 74),
             two_col_row("\x1b[90mWallet:\x1b[0m \x1b[36mTRU1111111...1111\x1b[0m", 39, "\x1b[90mWorker:\x1b[0m \x1b[1;33mlaptop\x1b[0m \x1b[90m(PPLNS Pool)\x1b[0m", 74),
             box_row("\x1b[1;35mHARDWARE & GPU ENGINE CONFIGURATION (1 GPUs Active)\x1b[0m", 74),
             two_col_row("\x1b[90mPrimary GPU:\x1b[0m \x1b[1;37mRTX 5060 Laptop (26 SMs)\x1b[0m", 39, "\x1b[90mAlgorithm  :\x1b[0m \x1b[1;32mTRUHash (Blackwell)\x1b[0m", 74),
@@ -2293,7 +2996,7 @@ mod tests {
             box_row("[18:54:54] ⚡ New block #27732 work template (diff: 1.80)", 74),
             box_row("[18:54:53] ⚡ Connected to WSS Stratum! Subscribing...", 74),
             box_row("[18:54:53] 🌐 Connecting to Stratum WSS: wss://tru.powgrid.xyz/stratum", 74),
-            box_row("[18:54:53] 🚀 Initialized PowGrid TRU GPU Miner v1.3.4 (1 GPU active)", 74),
+            box_row("[18:54:53] 🚀 Initialized PowGrid TRU GPU Miner v1.3.5 (1 GPU active)", 74),
         ];
 
         for (i, line) in lines.iter().enumerate() {

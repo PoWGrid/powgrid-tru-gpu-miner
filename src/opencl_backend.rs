@@ -344,8 +344,9 @@ impl OpenClWorker {
             (self.cl.cl_set_kernel_arg)(self.kernel, 8, std::mem::size_of::<*mut c_void>(), &self.d_found_nonce as *const _ as *const c_void);
             (self.cl.cl_set_kernel_arg)(self.kernel, 9, std::mem::size_of::<*mut c_void>(), &self.d_found_hash as *const _ as *const c_void);
 
-            let gws = batch_size as usize;
             let lws: usize = 256;
+            let aligned = ((batch_size as usize).max(1) + lws - 1) / lws * lws;
+            let gws = aligned;
             let err = (self.cl.cl_enqueue_nd_range_kernel)(self.queue, self.kernel, 1, std::ptr::null(), &gws, &lws, 0, std::ptr::null(), std::ptr::null_mut());
             if err != 0 {
                 return Err(format!("clEnqueueNDRangeKernel failed: {}", err));

@@ -31,6 +31,9 @@ int cuda_miner_get_device_count(int* out_count);
 // Query device properties and optimal tuning recommendation
 int cuda_miner_get_device_info(int device_id, CudaDeviceInfo* out_info);
 
+// Query PCI bus ID string (e.g. "0000:03:00.0") for deterministic NVML matching
+int cuda_miner_get_pci_bus_id(int device_id, char* out_pci, int out_len);
+
 // Initialize CUDA device and allocate continuous pipeline streams (returns 0 on success)
 int cuda_miner_init(int device_id);
 
